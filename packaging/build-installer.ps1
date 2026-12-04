@@ -75,7 +75,10 @@ foreach ($dll in $ffmpegDlls) {
     $resolved.payload += [pscustomobject]@{ path = $dll.FullName; name = $dll.Name }
 }
 $config = Join-Path $PSScriptRoot ".app-pack.resolved.json"
-$resolved | ConvertTo-Json -Depth 10 | Set-Content -Path $config -Encoding UTF8
+# Write without a BOM: deploy's build.rs parses this with serde_json, which
+# rejects the UTF-8 BOM that Windows PowerShell's -Encoding UTF8 adds.
+$resolvedJson = $resolved | ConvertTo-Json -Depth 10
+[IO.File]::WriteAllText($config, $resolvedJson, [Text.UTF8Encoding]::new($false))
 $cfg = $resolved
 Write-Host "   Added $($ffmpegDlls.Count) FFmpeg DLLs from $ffmpegBin"
 
@@ -124,6 +127,16 @@ if ($Manifest) {
         -Signature $sigPath `
         -Version $version `
         -Repo $Repo
+
+    # The manifest script writes with -Encoding UTF8 (BOM) under Windows
+    # PowerShell; rewrite it without a BOM so the updater can parse it.
+    $manifestPath = Join-Path $outDir "latest.json"
+    $manifestJson = [IO.File]::ReadAllText($manifestPath)
+    $manifest = $manifestJson | ConvertFrom-Json
+    if ($manifest.version -ne $version -or -not $manifest.platforms.'windows-x86_64'.signature -or -not $manifest.platforms.'windows-x86_64'.url) {
+        throw "Generated update manifest is incomplete or has the wrong version."
+    }
+    [IO.File]::WriteAllText($manifestPath, $manifestJson, [Text.UTF8Encoding]::new($false))
 }
 
 Write-Host ""
