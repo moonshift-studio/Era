@@ -132,8 +132,8 @@ if ($Manifest) {
     # PowerShell; rewrite it without a BOM so the updater can parse it.
     $manifestPath = Join-Path $outDir "latest.json"
     $manifestJson = [IO.File]::ReadAllText($manifestPath)
-    $manifest = $manifestJson | ConvertFrom-Json
-    if ($manifest.version -ne $version -or -not $manifest.platforms.'windows-x86_64'.signature -or -not $manifest.platforms.'windows-x86_64'.url) {
+    $manifestObj = $manifestJson | ConvertFrom-Json
+    if ($manifestObj.version -ne $version -or -not $manifestObj.platforms.'windows-x86_64'.signature -or -not $manifestObj.platforms.'windows-x86_64'.url) {
         throw "Generated update manifest is incomplete or has the wrong version."
     }
     [IO.File]::WriteAllText($manifestPath, $manifestJson, [Text.UTF8Encoding]::new($false))
