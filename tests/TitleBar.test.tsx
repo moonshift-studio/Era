@@ -5,6 +5,7 @@ import TitleBar from "../src/TitleBar";
 
 const windowApi = vi.hoisted(() => ({
   isMaximized: vi.fn(),
+  isFullscreen: vi.fn(),
   onResized: vi.fn(),
   minimize: vi.fn(),
   toggleMaximize: vi.fn(),
@@ -16,8 +17,13 @@ vi.mock("@tauri-apps/api/window", () => ({
   getCurrentWindow: () => windowApi,
 }));
 
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: vi.fn(() => Promise.resolve(vi.fn())),
+}));
+
 beforeEach(() => {
   windowApi.isMaximized.mockResolvedValue(false);
+  windowApi.isFullscreen.mockResolvedValue(false);
   windowApi.onResized.mockResolvedValue(vi.fn());
   windowApi.minimize.mockResolvedValue(undefined);
   windowApi.toggleMaximize.mockResolvedValue(undefined);

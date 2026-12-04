@@ -1,4 +1,4 @@
-import { defineConfig } from "vite";
+import { defineConfig } from "vitest/config";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 // @ts-expect-error type error without @types/node package
@@ -12,6 +12,9 @@ export default defineConfig(() => ({
     dedupe: ["react", "react-dom", "react/jsx-runtime"],
   },
   clearScreen: false,
+  test: {
+    include: ["tests/**/*.test.{ts,tsx}"],
+  },
   server: {
     port: 1420,
     strictPort: true,

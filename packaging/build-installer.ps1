@@ -1,0 +1,135 @@
+<#
+.SYNOPSIS
+    Era's installer build. Uses deploy (the sibling installer project) as a
+    dependency: points it at a resolved app-pack that includes Era's FFmpeg
+    runtime DLLs, builds it, and packages the result as the Era exe installer.
+
+    The deploy source must be a sibling checkout of this repo (or set
+    DEPLOY_DIR). Run deploy\scripts\setup-signing.ps1 once for signing
+    materials; signing and the updater manifest are optional steps.
+
+.PARAMETER Sign
+    Signs the installer exe with the code-signing certificate in the current
+    user's certificate store. Requires a prior setup-signing run.
+
+.PARAMETER Manifest
+    Generates latest.json next to the installer for the updater. Signs the
+    installer with the minisign updater key from TAURI_SIGNING_PRIVATE_KEY (or
+    packaging\keys\<App>-update.key).
+
+.PARAMETER Publish
+    Creates the GitHub release (needs gh; implies -Sign -Manifest).
+
+.EXAMPLE
+    npm run installer
+    npm run installer -- -Sign -Manifest
+#>
+param(
+    [switch]$Sign,
+    [switch]$Manifest,
+    [switch]$Publish,
+    [string]$Repo = "moonshift-studio/Era"
+)
+
+$ErrorActionPreference = "Stop"
+if ($Publish) { $Sign = $true; $Manifest = $true }
+
+$root = Split-Path -Parent $PSScriptRoot
+$deployDir = if ($env:DEPLOY_DIR) { $env:DEPLOY_DIR } else { Join-Path (Split-Path -Parent $root) "deploy" }
+$config = Join-Path $PSScriptRoot "app-pack.json"
+if (-not (Test-Path (Join-Path $deployDir "package.json"))) {
+    throw "deploy not found at $deployDir (set DEPLOY_DIR or clone it as a sibling)."
+}
+
+$cfg = Get-Content $config -Raw | ConvertFrom-Json
+$version = "$((Get-Content (Join-Path $PSScriptRoot $cfg.versionSource) -Raw | ConvertFrom-Json).version)"
+$outDir = Join-Path $PSScriptRoot "dist"
+New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+$setupExe = Join-Path $outDir "$($cfg.appName)_$version`_x64-setup.exe"
+
+Write-Host "==> 1/5 Building Era $version" -ForegroundColor Cyan
+Push-Location $root
+try {
+    cmd /c "npm run tauri build -- --no-bundle"
+    if ($LASTEXITCODE -ne 0) { throw "Era build failed" }
+} finally { Pop-Location }
+
+Write-Host "==> 2/5 Resolving FFmpeg runtime" -ForegroundColor Cyan
+$vcpkgRoot = $env:VCPKG_ROOT
+if (-not $vcpkgRoot) {
+    $candidate = Join-Path $env:USERPROFILE "vcpkg"
+    if (Test-Path -LiteralPath $candidate) { $vcpkgRoot = $candidate }
+}
+if (-not $vcpkgRoot -or -not (Test-Path -LiteralPath $vcpkgRoot)) {
+    throw "vcpkg not found. Set VCPKG_ROOT to the FFmpeg install used to build Era."
+}
+$ffmpegBin = Join-Path $vcpkgRoot "installed\x64-windows\bin"
+$ffmpegDlls = @(Get-ChildItem -LiteralPath $ffmpegBin -Filter "*.dll" -ErrorAction Stop |
+    Where-Object { $_.Name -notmatch '^pkgconf' })
+if ($ffmpegDlls.Count -eq 0) { throw "No FFmpeg DLLs found in $ffmpegBin." }
+
+# The installer embeds its payload at build time, so hand deploy a resolved
+# app-pack that also lists the FFmpeg DLLs Era links against at runtime.
+$resolved = Get-Content $config -Raw | ConvertFrom-Json
+foreach ($dll in $ffmpegDlls) {
+    $resolved.payload += [pscustomobject]@{ path = $dll.FullName; name = $dll.Name }
+}
+$config = Join-Path $PSScriptRoot ".app-pack.resolved.json"
+$resolved | ConvertTo-Json -Depth 10 | Set-Content -Path $config -Encoding UTF8
+$cfg = $resolved
+Write-Host "   Added $($ffmpegDlls.Count) FFmpeg DLLs from $ffmpegBin"
+
+Write-Host "==> 3/5 Building identity package" -ForegroundColor Cyan
+& (Join-Path $deployDir "scripts\make-identity-package.ps1") -Config $config
+
+Write-Host "==> 4/5 Building the deploy installer" -ForegroundColor Cyan
+$env:DEPLOY_APP_CONFIG = $config
+Push-Location $deployDir
+try {
+    cmd /c "npm run tauri build -- --no-bundle"
+    if ($LASTEXITCODE -ne 0) { throw "deploy build failed" }
+} finally { Pop-Location }
+Copy-Item (Join-Path $deployDir "src-tauri\target\release\deploy.exe") $setupExe -Force
+
+Write-Host "==> 5/5 Packaging" -ForegroundColor Cyan
+if ($Sign) {
+    $kits = "C:\Program Files (x86)\Windows Kits\10\bin"
+    $signtool = Get-ChildItem $kits -Filter "signtool.exe" -Recurse |
+        Where-Object { $_.FullName -match "\\x64\\" } |
+        Sort-Object FullName -Descending | Select-Object -First 1
+    $certName = $cfg.identityPublisher -replace "^CN=", ""
+    & $signtool.FullName sign /fd SHA256 /n $certName /s My $setupExe
+    if ($LASTEXITCODE -ne 0) { throw "signing the installer failed" }
+}
+
+if ($Manifest) {
+    $sigPath = "$setupExe.sig"
+    if (Test-Path -LiteralPath $sigPath) { Remove-Item -LiteralPath $sigPath -Force }
+    $keyFile = Join-Path $PSScriptRoot "keys\$($cfg.appName)-update.key"
+    Push-Location $root
+    try {
+        if ($env:TAURI_SIGNING_PRIVATE_KEY) {
+            npx --no-install tauri signer sign $setupExe
+        } elseif (Test-Path -LiteralPath $keyFile) {
+            npx --no-install tauri signer sign --private-key-path $keyFile $setupExe
+        } else {
+            throw "No updater signing key. Set TAURI_SIGNING_PRIVATE_KEY or run deploy\scripts\setup-signing.ps1."
+        }
+        if ($LASTEXITCODE -ne 0) { throw "updater signing failed" }
+    } finally { Pop-Location }
+
+    & (Join-Path $deployDir "scripts\make-release-manifest.ps1") `
+        -Config $config `
+        -Artifact $setupExe `
+        -Signature $sigPath `
+        -Version $version `
+        -Repo $Repo
+}
+
+Write-Host ""
+Write-Host "==> Installer ready: $setupExe" -ForegroundColor Green
+if ($Publish) {
+    gh release create "v$version" $setupExe "$setupExe.sig" (Join-Path $outDir "latest.json") --title "Era v$version" --generate-notes
+    if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
+    Write-Host "==> Published v$version" -ForegroundColor Green
+}

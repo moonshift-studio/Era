@@ -30,6 +30,17 @@
       "csp": null
     }
   },
+  "plugins": {
+    "updater": {
+      "endpoints": [
+        "https://github.com/moonshift-studio/Era/releases/latest/download/latest.json"
+      ],
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEY4MDY3MEE4RTdFQTRDMjcKUldRblRPcm5xSEFHK1BUQzFHWVRRK2huMTRvc1Nialg4QlV2NDBEYW5QTjVwOFN4QUg2NUxDOG4K",
+      "windows": {
+        "installMode": "passive"
+      }
+    }
+  },
   "bundle": {
     "active": true,
     "targets": "all",

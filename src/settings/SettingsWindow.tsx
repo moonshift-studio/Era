@@ -3,11 +3,12 @@ import { ToggleSwitch } from "./ToggleSwitch";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { ChevronRight, Droplets, Gauge, Languages, RotateCcw, Type } from "lucide-react";
+import { ChevronRight, Droplets, Gauge, Languages, RefreshCw, RotateCcw, Type } from "lucide-react";
 import { GlassSidebar, type GlassSidebarItem } from "glass-ui";
 import { SettingsGroup, OptionRow } from "./OptionRow";
 import { SliderRow } from "./SliderRow";
 import { RadioGroup, RadioOption } from "./RadioOption";
+import { UpdatesPane } from "./UpdatesPane";
 import "./settings.css";
 
 interface Material {
@@ -90,6 +91,7 @@ const PANES: GlassSidebarItem[] = [
   { id: "tracks", label: "Audio & Subtitles", icon: <Languages size={15} strokeWidth={2} /> },
   { id: "subtitle-style", label: "Subtitle Style", icon: <Type size={15} strokeWidth={2} /> },
   { id: "liquid-glass", label: "Liquid Glass", icon: <Droplets size={15} strokeWidth={2} /> },
+  { id: "updates", label: "Updates", icon: <RefreshCw size={15} strokeWidth={2} /> },
 ];
 
 /** Every searchable entry; the sidebar search drives a results page from it. */
@@ -128,6 +130,9 @@ const SEARCH_INDEX: Array<{ pane: string; group: string; label: string; keywords
   { pane: "liquid-glass", group: "Reveal animation", label: "Turbulence strength" },
   { pane: "liquid-glass", group: "Reveal animation", label: "Turbulence scale" },
   { pane: "liquid-glass", group: "Reveal animation", label: "Wobble" },
+  { pane: "updates", group: "Version", label: "Current version" },
+  { pane: "updates", group: "Version", label: "Check GitHub releases for a new version", keywords: ["upgrade", "release", "new version"] },
+  { pane: "updates", group: "Update", label: "Update and restart", keywords: ["install"] },
 ];
 
 const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 2];
@@ -635,6 +640,8 @@ export function SettingsWindow() {
             </SettingsGroup>
           </>
         )}
+
+        {!searching && activePane.id === "updates" && <UpdatesPane />}
 
         <div className="settings-footer">
           <button type="button" className="settings-reset-button" onClick={() => void reset()}>

@@ -1,6 +1,7 @@
 mod library;
 mod settings;
 mod thumbnail;
+mod updates;
 mod video_surface;
 mod window_frame;
 
@@ -146,6 +147,19 @@ impl PlayerState {
     }
 }
 
+/// Silent update check a while after boot so the Updates pane can show an
+/// available version without delaying startup. Failures are swallowed.
+fn spawn_startup_update_check(app_handle: AppHandle) {
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(30));
+        if let Ok(status) = tauri::async_runtime::block_on(updates::run_check(&app_handle)) {
+            if status.available {
+                let _ = app_handle.emit("update://available", status);
+            }
+        }
+    });
+}
+
 fn setup(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
     let store = SettingsStore::load(app.handle());
     let saved = store.get();
@@ -174,6 +188,7 @@ fn setup(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
     spawn_subtitle_pump(app.handle().clone());
     spawn_key_pump(app.handle().clone());
     spawn_preview_watchdog(app.handle().clone());
+    spawn_startup_update_check(app.handle().clone());
     Ok(())
 }
 
@@ -1890,6 +1905,7 @@ pub fn run() {
     let state = PlayerState::new().expect("failed to initialize Era media engine");
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(state)
         .manage(PreviewState(Mutex::new(None)))
         .manage(PlaylistState(Mutex::new(Playlist::default())))
@@ -1925,6 +1941,8 @@ pub fn run() {
             set_playback_speed,
             get_playback_speed,
             open_settings_window,
+            updates::check_for_update,
+            updates::install_update,
             open_quick_menu,
             show_quick_menu,
             hide_quick_menu,

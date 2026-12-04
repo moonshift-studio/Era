@@ -1,0 +1,174 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  VCPKG_REVISION: ba33ef1a2fb3c6519e819cd767bb8fd1677f1323
+  VCPKG_CACHE_KEY: vcpkg-ffmpeg-x64-windows-v4-ba33ef1
+
+jobs:
+  # Builds FFmpeg once and saves the vcpkg tree; the release job restores it.
+  ffmpeg-cache:
+    runs-on: windows-latest
+    steps:
+      - id: restore
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}\vcpkg
+          key: ${{ env.VCPKG_CACHE_KEY }}
+
+      - name: Set up vcpkg
+        if: steps.restore.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $vcpkgDir = "$env:RUNNER_TEMP\vcpkg"
+          git init $vcpkgDir
+          git -C $vcpkgDir remote add origin https://github.com/microsoft/vcpkg.git
+          git -C $vcpkgDir fetch --depth 1 origin ${{ env.VCPKG_REVISION }}
+          git -C $vcpkgDir checkout FETCH_HEAD
+          & "$vcpkgDir\bootstrap-vcpkg.bat" -disableMetrics
+          "VCPKG_ROOT=$vcpkgDir" >> $env:GITHUB_ENV
+
+      - name: Install FFmpeg
+        if: steps.restore.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $log = "$env:RUNNER_TEMP\vcpkg-install.log"
+          & "$env:VCPKG_ROOT\vcpkg.exe" install ffmpeg:x64-windows --clean-buildtrees-after-build 2>&1 |
+            Tee-Object -FilePath $log
+          if ($LASTEXITCODE -ne 0) {
+            Get-Content $log -Tail 25 | ForEach-Object { "::error::$_" }
+            exit 1
+          }
+
+      - name: Save cache
+        if: steps.restore.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}\vcpkg
+          key: ${{ env.VCPKG_CACHE_KEY }}
+
+  release:
+    needs: ffmpeg-cache
+    runs-on: windows-latest
+    env:
+      DEPLOY_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+      TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+
+    steps:
+      - name: Checkout Era
+        uses: actions/checkout@v4
+        with:
+          path: Era
+
+      - name: Checkout sibling crates (Cargo [patch] targets)
+        uses: actions/checkout@v4
+        with:
+          repository: alphamerics/liquid-glass
+          path: liquid-glass
+
+      - name: Checkout glass-ui
+        uses: actions/checkout@v4
+        with:
+          repository: alphamerics/glass-ui
+          path: glass-ui
+
+      - name: Checkout media engine
+        uses: actions/checkout@v4
+        with:
+          repository: moonshift-studio/Photon
+          path: Video Rendering Pipeline
+
+      - name: Checkout deploy (installer)
+        uses: actions/checkout@v4
+        with:
+          repository: moonshift-studio/Deploy
+          path: deploy
+
+      - name: Install Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install Rust (msvc)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Verify release tag and versions
+        working-directory: Era
+        run: |
+          if ("${{ github.ref_type }}" -ne "tag") { throw "Run releases from a version tag, not a branch." }
+          node scripts/release.mjs --verify-tag "$env:GITHUB_REF_NAME"
+          if ($LASTEXITCODE -ne 0) { throw "Release verification failed." }
+
+      - name: Restore cargo caches
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: Era/src-tauri -> target
+          prefix-key: era
+
+      - name: Restore FFmpeg cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}\vcpkg
+          key: ${{ env.VCPKG_CACHE_KEY }}
+          fail-on-cache-miss: true
+
+      - name: Install LLVM and pkg-config
+        shell: bash
+        run: choco install llvm pkgconfiglite -y --no-progress
+
+      - name: Export FFmpeg environment
+        shell: pwsh
+        run: |
+          $vcpkgRoot = "$env:RUNNER_TEMP\vcpkg"
+          "VCPKG_ROOT=$vcpkgRoot" >> $env:GITHUB_ENV
+          "PKG_CONFIG_PATH=$vcpkgRoot\installed\x64-windows\lib\pkgconfig;$vcpkgRoot\installed\x64-windows\debug\lib\pkgconfig" >> $env:GITHUB_ENV
+          "LIBCLANG_PATH=C:\Program Files\LLVM\bin" >> $env:GITHUB_ENV
+          "$vcpkgRoot\installed\x64-windows\bin" >> $env:GITHUB_PATH
+
+      - name: Install glass-ui dependencies
+        working-directory: glass-ui
+        run: npm ci
+
+      - name: Install Era dependencies
+        working-directory: Era
+        run: npm ci
+
+      - name: Install deploy dependencies
+        working-directory: deploy
+        run: npm ci
+
+      - name: Import code-signing certificate
+        env:
+          WINDOWS_CERT_PFX: ${{ secrets.WINDOWS_CERT_PFX }}
+        run: |
+          [IO.File]::WriteAllBytes("$env:TEMP\cert.pfx", [Convert]::FromBase64String($env:WINDOWS_CERT_PFX))
+          $pw = ConvertTo-SecureString -String $env:DEPLOY_CERT_PASSWORD -AsPlainText -Force
+          Import-PfxCertificate -FilePath "$env:TEMP\cert.pfx" -CertStoreLocation Cert:\CurrentUser\My -Password $pw
+
+      - name: Build and package installer
+        working-directory: Era
+        env:
+          DEPLOY_DIR: ${{ github.workspace }}\deploy
+        run: |
+          powershell -ExecutionPolicy Bypass -File packaging\build-installer.ps1 -Sign -Manifest -Repo "${{ github.repository }}"
+          if ($LASTEXITCODE -ne 0) { throw "Installer build failed." }
+
+      - name: Create GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          fail_on_unmatched_files: true
+          files: |
+            Era/packaging/dist/latest.json
+            Era/packaging/dist/Era_*_x64-setup.exe
+            Era/packaging/dist/Era_*_x64-setup.exe.sig
