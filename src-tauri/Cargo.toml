@@ -1,6 +1,6 @@
 [package]
 name = "era"
-version = "0.1.0"
+version = "0.1.1"
 description = "Era — a liquid-glass media player"
 authors = ["Moonshift"]
 edition = "2021"
