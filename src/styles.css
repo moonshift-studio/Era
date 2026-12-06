@@ -102,6 +102,23 @@ html.fullscreen .video-player {
   font-size: 14px;
 }
 
+.audio-visualizer {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  width: min(560px, 60vw);
+  height: 120px;
+}
+
+.audio-visualizer-dot {
+  width: 4px;
+  min-height: 4px;
+  border-radius: 999px;
+  background: var(--glass-text-secondary, #9ba1a6);
+  transition: height 70ms linear;
+}
+
 .control-glass-anchor {
   position: absolute;
   z-index: 1;
@@ -153,6 +170,18 @@ html.fullscreen .video-player {
 .time-scrubber {
   flex: 1 1 auto;
   min-width: 80px;
+}
+
+.control-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  padding: 0 8px;
+  color: var(--glass-text-primary);
+  font-size: 13px;
+  text-align: center;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .volume-group {

@@ -15,8 +15,6 @@ use std::{
 };
 use tauri::{AppHandle, Manager};
 
-pub const VIDEO_EXTENSIONS: &[&str] = &["mp4", "m4v", "mov", "webm", "mkv", "avi", "mpeg", "mpg", "ts"];
-
 #[derive(Clone, Serialize)]
 pub struct PlaylistItem {
     pub path: String,
@@ -48,14 +46,7 @@ impl Playlist {
             if let Ok(entries) = std::fs::read_dir(folder) {
                 for entry in entries.flatten() {
                     let path = entry.path();
-                    let is_video = path
-                        .extension()
-                        .and_then(|extension| extension.to_str())
-                        .map(|extension| {
-                            VIDEO_EXTENSIONS.contains(&extension.to_ascii_lowercase().as_str())
-                        })
-                        .unwrap_or(false);
-                    if is_video && path.is_file() {
+                    if crate::formats::is_media_file(&path) && path.is_file() {
                         items.push(path.to_string_lossy().into_owned());
                     }
                 }

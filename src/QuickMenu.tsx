@@ -37,6 +37,7 @@ interface PlaylistView {
 const PLAYLIST_WINDOW = 12;
 
 type MenuKind = "settings" | "language";
+type MediaKind = "video" | "audio" | "image";
 
 function trackLabel(track: Track): string {
   const base = track.title || track.language || track.codec || `Track ${track.index + 1}`;
@@ -67,6 +68,7 @@ function playlistEntries(playlist: PlaylistView): DropdownEntry[] {
 /** Quick-settings popover shown in its own transparent window above the controls. */
 export function QuickMenu() {
   const [kind, setKind] = useState<MenuKind | null>(null);
+  const [mediaKind, setMediaKind] = useState<MediaKind>("video");
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [tracks, setTracks] = useState<TrackList | null>(null);
   const [playlist, setPlaylist] = useState<PlaylistView>({ items: [], index: 0 });
@@ -87,6 +89,7 @@ export function QuickMenu() {
     void listen<MenuKind>("quickmenu:open", async (event) => {
       readyRef.current = false;
       try {
+        setMediaKind(await invoke<MediaKind>("get_media_kind"));
         if (event.payload === "language") {
           setTracks(await invoke<TrackList>("get_tracks"));
         } else {
@@ -142,58 +145,72 @@ export function QuickMenu() {
 
   let items: DropdownEntry[] = [];
   if (kind === "settings" && settings) {
+    const autoplayLabel =
+      mediaKind === "audio" ? "Autoplay Next Track" : "Autoplay Next Video";
     items = [
-      {
-        type: "item",
-        id: "speed",
-        label: "Playback Speed",
-        submenu: SPEEDS.map((rate) => ({
-          type: "item" as const,
-          id: `speed-${rate}`,
-          label: rate === 1 ? "Normal" : `${rate}×`,
-          checked: Math.abs(settings.playback_speed - rate) < 0.001,
-          onSelect: () => {
-            void invoke("set_playback_speed", { rate }).catch(report);
-          },
-        })),
-      },
-      {
-        type: "item",
-        id: "subtitles",
-        label: "Subtitles",
-        checked: settings.subtitles_enabled,
-        keepOpen: true,
-        onSelect: () => {
-          const enabled = !settings.subtitles_enabled;
-          setSettings({ ...settings, subtitles_enabled: enabled });
-          void invoke("set_subtitles_enabled", { enabled }).catch(report);
-        },
-      },
-      {
-        type: "item",
-        id: "dynamic-fullscreen",
-        label: "Dynamic Fullscreen",
-        checked: settings.dynamic_fullscreen,
-        keepOpen: true,
-        onSelect: () => {
-          const enabled = !settings.dynamic_fullscreen;
-          setSettings({ ...settings, dynamic_fullscreen: enabled });
-          void invoke("set_dynamic_fullscreen", { enabled }).catch(report);
-        },
-      },
+      ...(mediaKind !== "image"
+        ? ([
+            {
+              type: "item",
+              id: "speed",
+              label: "Playback Speed",
+              submenu: SPEEDS.map((rate) => ({
+                type: "item" as const,
+                id: `speed-${rate}`,
+                label: rate === 1 ? "Normal" : `${rate}×`,
+                checked: Math.abs(settings.playback_speed - rate) < 0.001,
+                onSelect: () => {
+                  void invoke("set_playback_speed", { rate }).catch(report);
+                },
+              })),
+            },
+          ] as DropdownEntry[])
+        : []),
+      ...(mediaKind === "video"
+        ? ([
+            {
+              type: "item",
+              id: "subtitles",
+              label: "Subtitles",
+              checked: settings.subtitles_enabled,
+              keepOpen: true,
+              onSelect: () => {
+                const enabled = !settings.subtitles_enabled;
+                setSettings({ ...settings, subtitles_enabled: enabled });
+                void invoke("set_subtitles_enabled", { enabled }).catch(report);
+              },
+            },
+            {
+              type: "item",
+              id: "dynamic-fullscreen",
+              label: "Dynamic Fullscreen",
+              checked: settings.dynamic_fullscreen,
+              keepOpen: true,
+              onSelect: () => {
+                const enabled = !settings.dynamic_fullscreen;
+                setSettings({ ...settings, dynamic_fullscreen: enabled });
+                void invoke("set_dynamic_fullscreen", { enabled }).catch(report);
+              },
+            },
+          ] as DropdownEntry[])
+        : []),
       { type: "separator" },
-      {
-        type: "item",
-        id: "autoplay",
-        label: "Autoplay Next Video",
-        checked: settings.autoplay,
-        keepOpen: true,
-        onSelect: () => {
-          const enabled = !settings.autoplay;
-          setSettings({ ...settings, autoplay: enabled });
-          void invoke("set_autoplay", { enabled }).catch(report);
-        },
-      },
+      ...(mediaKind !== "image"
+        ? ([
+            {
+              type: "item",
+              id: "autoplay",
+              label: autoplayLabel,
+              checked: settings.autoplay,
+              keepOpen: true,
+              onSelect: () => {
+                const enabled = !settings.autoplay;
+                setSettings({ ...settings, autoplay: enabled });
+                void invoke("set_autoplay", { enabled }).catch(report);
+              },
+            },
+          ] as DropdownEntry[])
+        : []),
       ...(playlist.items.length > 1
         ? ([
             {
@@ -205,7 +222,7 @@ export function QuickMenu() {
             {
               type: "item",
               id: "next-video",
-              label: "Next Video",
+              label: "Next",
               disabled: playlist.index >= playlist.items.length - 1,
               onSelect: () => {
                 void invoke("playlist_step", { delta: 1 }).catch(report);
@@ -214,7 +231,7 @@ export function QuickMenu() {
             {
               type: "item",
               id: "previous-video",
-              label: "Previous Video",
+              label: "Previous",
               disabled: playlist.index <= 0,
               onSelect: () => {
                 void invoke("playlist_step", { delta: -1 }).catch(report);
@@ -267,9 +284,13 @@ export function QuickMenu() {
     items = [
       { type: "label", label: "Audio" },
       ...audio,
-      { type: "separator" },
-      { type: "label", label: "Subtitles" },
-      ...subtitles,
+      ...(mediaKind === "video"
+        ? ([
+            { type: "separator" },
+            { type: "label", label: "Subtitles" },
+            ...subtitles,
+          ] as DropdownEntry[])
+        : []),
     ];
   }
 

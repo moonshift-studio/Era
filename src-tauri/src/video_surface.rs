@@ -22,8 +22,9 @@ use windows::{
             HiDpi::GetDpiForWindow,
             WindowsAndMessaging::{
                 CreateWindowExW, DefWindowProcW, RegisterClassExW, SetWindowPos, ShowWindowAsync,
-                HMENU, HTTRANSPARENT, HWND_TOP, SWP_NOACTIVATE, SW_SHOWNA, WINDOW_EX_STYLE,
-                WM_ERASEBKGND, WM_NCHITTEST, WNDCLASSEXW, WS_CHILD, WS_CLIPSIBLINGS,
+                HMENU, HTTRANSPARENT, HWND_TOP, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNA,
+                WINDOW_EX_STYLE, WM_ERASEBKGND, WM_NCHITTEST, WNDCLASSEXW, WS_CHILD,
+                WS_CLIPSIBLINGS,
             },
         },
     },
@@ -34,6 +35,7 @@ use windows::{
 struct SignalState {
     frame: bool,
     resize: Option<(u32, u32)>,
+    visibility: Option<bool>,
     stop: bool,
 }
 
@@ -47,6 +49,10 @@ pub struct FrameSignal {
 impl FrameSignal {
     pub fn wake(&self) {
         self.update(|state| state.frame = true);
+    }
+
+    fn set_visible(&self, visible: bool) {
+        self.update(|state| state.visibility = Some(visible));
     }
 
     fn resize(&self, width: u32, height: u32) {
@@ -68,12 +74,16 @@ impl FrameSignal {
         let mut state = self
             .ready
             .wait_while(guard, |state| {
-                !(state.frame || state.resize.is_some() || state.stop)
+                !(state.frame
+                    || state.resize.is_some()
+                    || state.visibility.is_some()
+                    || state.stop)
             })
             .unwrap_or_else(PoisonError::into_inner);
         SignalState {
             frame: std::mem::take(&mut state.frame),
             resize: state.resize.take(),
+            visibility: state.visibility.take(),
             stop: state.stop,
         }
     }
@@ -202,6 +212,12 @@ impl VideoSurface {
         self.signal.resize(width as u32, height as u32);
     }
 
+    /// Shows or hides the surface. Hidden surfaces drop incoming frames, so an
+    /// audio track opened after a video does not leave the old frame behind.
+    pub fn set_visible(&self, visible: bool) {
+        self.signal.set_visible(visible);
+    }
+
     pub fn shutdown(&self) {
         self.signal.stop();
         let Some(thread) = self
@@ -238,12 +254,24 @@ fn render_loop(
 
     let mut last_frame = None;
     let mut shown = false;
+    let mut visible = true;
     let mut last_size: Option<(f64, f64)> = None;
 
     loop {
         let signal = feed.signal.wait();
         if signal.stop {
             break;
+        }
+
+        if let Some(show) = signal.visibility {
+            visible = show;
+            if !show {
+                shown = false;
+                last_frame = None;
+                unsafe {
+                    let _ = ShowWindowAsync(HWND(target.hwnd as *mut _), SW_HIDE);
+                }
+            }
         }
 
         let mut redraw = false;
@@ -253,28 +281,32 @@ fn render_loop(
             }
             redraw = true;
         }
-        if let Some(frame) = feed.slot.take() {
-            let (num, den) = frame.sample_aspect_ratio;
-            let sar = if num > 0 && den > 0 {
-                f64::from(num) / f64::from(den)
-            } else {
-                1.0
-            };
-            let size = (f64::from(frame.width) * sar, f64::from(frame.height));
-            if last_size != Some(size) {
-                last_size = Some(size);
-                on_video_size(size.0, size.1);
-            }
-            if !shown {
-                shown = true;
-                unsafe {
-                    let _ = ShowWindowAsync(HWND(target.hwnd as *mut _), SW_SHOWNA);
+        if visible {
+            if let Some(frame) = feed.slot.take() {
+                let (num, den) = frame.sample_aspect_ratio;
+                let sar = if num > 0 && den > 0 {
+                    f64::from(num) / f64::from(den)
+                } else {
+                    1.0
+                };
+                let size = (f64::from(frame.width) * sar, f64::from(frame.height));
+                if last_size != Some(size) {
+                    last_size = Some(size);
+                    on_video_size(size.0, size.1);
                 }
+                if !shown {
+                    shown = true;
+                    unsafe {
+                        let _ = ShowWindowAsync(HWND(target.hwnd as *mut _), SW_SHOWNA);
+                    }
+                }
+                last_frame = Some(frame);
+                redraw = true;
             }
-            last_frame = Some(frame);
-            redraw = true;
+        } else {
+            let _ = feed.slot.take();
         }
-        if redraw {
+        if redraw && visible {
             if let Some(frame) = &last_frame {
                 if let Err(error) = renderer.present_frame(frame) {
                     eprintln!("Video present failed: {error}");

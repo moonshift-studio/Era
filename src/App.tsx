@@ -3,6 +3,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { emit, listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
+  ChevronLeft,
+  ChevronRight,
   FastForward,
   Languages,
   Maximize,
@@ -15,6 +17,7 @@ import {
   VolumeX,
 } from "lucide-react";
 import { GlassButton, GlassSlider, LiquidGlassSurface } from "glass-ui";
+import { AudioVisualizer } from "./AudioVisualizer";
 import TitleBar from "./TitleBar";
 import { SettingsWindow } from "./settings/SettingsWindow";
 import { SubtitleOverlay } from "./SubtitleOverlay";
@@ -28,12 +31,20 @@ const playerEvents = {
   source: "player:source",
   state: "player:state",
   time: "player:time",
+  kind: "player:kind",
 } as const;
 
 type PlayerTime = {
   position: number;
   duration: number;
 };
+
+type MediaKind = "video" | "audio" | "image";
+
+interface PlaylistView {
+  items: Array<{ path: string; name: string }>;
+  index: number;
+}
 
 function errorMessage(reason: unknown): string {
   return reason instanceof Error ? reason.message : String(reason);
@@ -62,8 +73,15 @@ function VideoPlayer() {
   const openingRef = useRef(false);
   const [videoTitle, setVideoTitle] = useState("");
   const [hasVideo, setHasVideo] = useState(false);
+  const [kind, setKind] = useState<MediaKind>("video");
   const [error, setError] = useState<string | null>(null);
   const [controlsVisible, setControlsVisible] = useState(true);
+
+  useEffect(() => {
+    void invoke<MediaKind>("get_media_kind")
+      .then(setKind)
+      .catch(() => undefined);
+  }, []);
 
   useEffect(() => {
     let disposed = false;
@@ -131,6 +149,7 @@ function VideoPlayer() {
         setHasVideo(true);
         setError(null);
       }),
+      listen<MediaKind>(playerEvents.kind, (event) => setKind(event.payload)),
       listen(playerEvents.open, () => {
         void openVideo();
       }),
@@ -156,7 +175,8 @@ function VideoPlayer() {
     <main className="player-shell">
       <TitleBar videoTitle={videoTitle} onOpen={() => void openVideo()} onError={setError} />
       <section className="video-player">
-        {!hasVideo && <div className="video-empty">Open a video to begin</div>}
+        {!hasVideo && <div className="video-empty">Open a video, song, or image to begin</div>}
+        {kind === "audio" && <AudioVisualizer />}
       </section>
       {controlsVisible && (
         <div className="control-glass-anchor" aria-hidden="true">
@@ -189,6 +209,9 @@ function ControlContainer() {
   const [volume, setVolume] = useState(0.8);
   const [muted, setMuted] = useState(false);
   const [visible, setVisible] = useState(true);
+  const [kind, setKind] = useState<MediaKind>("video");
+  const [title, setTitle] = useState("");
+  const [playlist, setPlaylist] = useState<PlaylistView>({ items: [], index: 0 });
   const volumeRef = useRef(0.8);
   const mutedRef = useRef(false);
   const displayedPosition = scrubPosition ?? position;
@@ -252,17 +275,30 @@ function ControlContainer() {
       .catch(() => undefined);
   }, []);
   useEffect(() => {
+    void invoke<MediaKind>("get_media_kind")
+      .then((value) => setKind(value))
+      .catch(() => undefined);
+    void invoke<PlaylistView>("get_playlist")
+      .then(setPlaylist)
+      .catch(() => undefined);
+  }, []);
+  useEffect(() => {
     let disposed = false;
     let unlisten: Array<() => void> = [];
 
     void Promise.all([
       listen<boolean>("controls:visible", (event) => setVisible(event.payload)),
       listen<boolean>(playerEvents.state, (event) => setPlaying(event.payload)),
+      listen<MediaKind>(playerEvents.kind, (event) => setKind(event.payload)),
       listen<string>(playerEvents.source, (event) => {
         sourceRef.current = event.payload;
+        setTitle(event.payload.split(/[\\/]/).pop() || event.payload);
         // A load resets the engine's audio; re-apply the user's choice.
         void invoke("set_volume", { volume: volumeRef.current }).catch(() => undefined);
         void invoke("set_muted", { muted: mutedRef.current }).catch(() => undefined);
+        void invoke<PlaylistView>("get_playlist")
+          .then(setPlaylist)
+          .catch(() => undefined);
         setHasSource(true);
         setPlaying(false);
         setPosition(0);
@@ -327,6 +363,12 @@ function ControlContainer() {
     void seekTo(displayedPosition + seconds);
   }
 
+  function stepPlaylist(delta: number) {
+    void invoke("playlist_step", { delta }).catch((reason: unknown) =>
+      setError(errorMessage(reason)),
+    );
+  }
+
   function reportError(reason: unknown) {
     setError(errorMessage(reason));
   }
@@ -362,91 +404,130 @@ function ControlContainer() {
 
   const VolumeIcon = muted || volume <= 0 ? VolumeX : volume < 0.5 ? Volume1 : Volume2;
 
+  const transport = (
+    <>
+      <GlassButton onClick={() => skipBy(-10)} disabled={!hasSource} aria-label="Back 10 seconds">
+        <Rewind size={18} fill="currentColor" />
+      </GlassButton>
+      <GlassButton
+        variant="primary"
+        onClick={() => void togglePlayback()}
+        disabled={!hasSource}
+        aria-label={playing ? "Pause" : "Play"}
+      >
+        {playing ? <Pause size={18} fill="currentColor" /> : <Play size={18} fill="currentColor" />}
+      </GlassButton>
+      <GlassButton onClick={() => skipBy(10)} disabled={!hasSource} aria-label="Forward 10 seconds">
+        <FastForward size={18} fill="currentColor" />
+      </GlassButton>
+    </>
+  );
+
+  const timeline = (
+    <>
+      <span className="timestamp">{formatTime(displayedPosition)}</span>
+      <GlassSlider
+        className="time-scrubber"
+        min={0}
+        max={duration || 1}
+        step={0.1}
+        value={Math.min(displayedPosition, duration || displayedPosition)}
+        disabled={!hasSource || duration <= 0}
+        label="Playback position"
+        onChange={(value) => {
+          scrubbingRef.current = true;
+          setScrubPosition(value);
+        }}
+        onCommit={(value) => void seekTo(value)}
+        onHover={hoverScrubber}
+      />
+      <span className="timestamp">{formatTime(duration)}</span>
+    </>
+  );
+
+  const volumeControls = (
+    <div className="volume-group">
+      <GlassButton onClick={() => changeMuted(!muted)} aria-label={muted ? "Unmute" : "Mute"}>
+        <VolumeIcon size={18} fill="currentColor" />
+      </GlassButton>
+      <div className="volume-slider">
+        <GlassSlider
+          min={0}
+          max={1}
+          step={0.01}
+          value={muted ? 0 : volume}
+          label="Volume"
+          onChange={changeVolume}
+          onCommit={changeVolume}
+        />
+      </div>
+    </div>
+  );
+
+  const settingsButton = (
+    <GlassButton
+      aria-label="Settings"
+      onClick={(event) => openQuickMenu("settings", event.currentTarget)}
+    >
+      <Settings size={18} />
+    </GlassButton>
+  );
+
+  const languageButton = (
+    <GlassButton
+      aria-label={kind === "video" ? "Audio and subtitle tracks" : "Audio tracks"}
+      onClick={(event) => openQuickMenu("language", event.currentTarget)}
+    >
+      <Languages size={18} />
+    </GlassButton>
+  );
+
+  const fullscreenButton = (
+    <GlassButton
+      onClick={() => void invoke("toggle_fullscreen").catch((reason: unknown) => setError(errorMessage(reason)))}
+      aria-label="Toggle fullscreen"
+    >
+      <Maximize size={18} />
+    </GlassButton>
+  );
+
   return (
     <div className={`control-container${visible ? "" : " control-hidden"}`}>
-      <div className="controls">
-        <GlassButton
-          onClick={() => skipBy(-10)}
-          disabled={!hasSource}
-          aria-label="Back 10 seconds"
-        >
-          <Rewind size={18} fill="currentColor" />
-        </GlassButton>
-        <GlassButton
-          variant="primary"
-          onClick={() => void togglePlayback()}
-          disabled={!hasSource}
-          aria-label={playing ? "Pause" : "Play"}
-        >
-          {playing ? <Pause size={18} fill="currentColor" /> : <Play size={18} fill="currentColor" />}
-        </GlassButton>
-        <GlassButton
-          onClick={() => skipBy(10)}
-          disabled={!hasSource}
-          aria-label="Forward 10 seconds"
-        >
-          <FastForward size={18} fill="currentColor" />
-        </GlassButton>
+      <div className={`controls controls-${kind}`}>
         {error ? (
           <span className="control-error" role="alert" title={error}>
             {error}
           </span>
+        ) : kind === "image" ? (
+          <>
+            <GlassButton
+              onClick={() => stepPlaylist(-1)}
+              disabled={!hasSource || playlist.index <= 0}
+              aria-label="Previous image"
+            >
+              <ChevronLeft size={18} />
+            </GlassButton>
+            <span className="control-title" title={title}>
+              {title || "Image"}
+            </span>
+            <GlassButton
+              onClick={() => stepPlaylist(1)}
+              disabled={!hasSource || playlist.index >= playlist.items.length - 1}
+              aria-label="Next image"
+            >
+              <ChevronRight size={18} />
+            </GlassButton>
+            {settingsButton}
+            {fullscreenButton}
+          </>
         ) : (
           <>
-            <span className="timestamp">{formatTime(displayedPosition)}</span>
-            <GlassSlider
-              className="time-scrubber"
-              min={0}
-              max={duration || 1}
-              step={0.1}
-              value={Math.min(displayedPosition, duration || displayedPosition)}
-              disabled={!hasSource || duration <= 0}
-              label="Playback position"
-              onChange={(value) => {
-                scrubbingRef.current = true;
-                setScrubPosition(value);
-              }}
-              onCommit={(value) => void seekTo(value)}
-              onHover={hoverScrubber}
-            />
-            <span className="timestamp">{formatTime(duration)}</span>
-            <div className="volume-group">
-              <GlassButton
-                onClick={() => changeMuted(!muted)}
-                aria-label={muted ? "Unmute" : "Mute"}
-              >
-                <VolumeIcon size={18} fill="currentColor" />
-              </GlassButton>
-              <div className="volume-slider">
-                <GlassSlider
-                  min={0}
-                  max={1}
-                  step={0.01}
-                  value={muted ? 0 : volume}
-                  label="Volume"
-                  onChange={changeVolume}
-                  onCommit={changeVolume}
-                />
-              </div>
-            </div>
-            <GlassButton
-              aria-label="Audio and subtitle tracks"
-              onClick={(event) => openQuickMenu("language", event.currentTarget)}
-            >
-              <Languages size={18} />
-            </GlassButton>
-            <GlassButton
-              aria-label="Settings"
-              onClick={(event) => openQuickMenu("settings", event.currentTarget)}
-            >
-              <Settings size={18} />
-            </GlassButton>
-            <GlassButton
-              onClick={() => void invoke("toggle_fullscreen").catch((reason: unknown) => setError(errorMessage(reason)))}
-              aria-label="Toggle fullscreen"
-            >
-              <Maximize size={18} />
-            </GlassButton>
+            {transport}
+            {timeline}
+            {volumeControls}
+            {languageButton}
+            {settingsButton}
+            {kind === "video" && fullscreenButton}
           </>
         )}
       </div>

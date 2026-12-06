@@ -1,3 +1,5 @@
+mod audio_meter;
+mod formats;
 mod library;
 mod settings;
 mod thumbnail;
@@ -16,6 +18,7 @@ use media_playback_engine::{
     events::PlaybackEvent,
     renderer::LatestFrameRenderer,
 };
+use formats::MediaKind;
 use library::{Playlist, PlaylistView, Profile, ProfileStore, TrackSig};
 use serde::Serialize;
 use settings::{Settings, SettingsStore, SubtitleStyle};
@@ -184,6 +187,7 @@ fn setup(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
     spawn_group_pump(app.handle().clone());
     spawn_media_event_pump(app.handle().clone());
     spawn_time_pump(app.handle().clone());
+    audio_meter::start_monitor(app.handle().clone());
     spawn_controls_visibility_pump(app.handle().clone());
     spawn_subtitle_pump(app.handle().clone());
     spawn_key_pump(app.handle().clone());
@@ -718,7 +722,9 @@ fn spawn_subtitle_pump(app_handle: AppHandle) {
                 let Ok(runtime) = state.runtime.try_lock() else {
                     continue;
                 };
-                let cue = if SUBTITLES_ENABLED.load(Ordering::Acquire) {
+                let cue = if SUBTITLES_ENABLED.load(Ordering::Acquire)
+                    && current_kind() == MediaKind::Video
+                {
                     runtime.active_subtitle()
                 } else {
                     None
@@ -1086,7 +1092,12 @@ fn spawn_media_event_pump(app_handle: AppHandle) {
         while let Ok(event) = events.recv() {
             let message = match event {
                 PlaybackEvent::LoadFailed { source, message } => {
-                    Some(format!("Could not load {source}: {message}"))
+                    notify(
+                        &app_handle,
+                        &format!("Could not open {}", library::file_name(&source)),
+                        Some(message),
+                    );
+                    None
                 }
                 PlaybackEvent::WorkerError { worker, message } => {
                     Some(format!("Media {worker} failed: {message}"))
@@ -1162,7 +1173,10 @@ fn spawn_time_pump(app_handle: AppHandle) {
             }
             time
         };
-        if finished && app_handle.state::<SettingsStore>().get().autoplay {
+        if finished
+            && app_handle.state::<SettingsStore>().get().autoplay
+            && current_kind() != MediaKind::Image
+        {
             advance_playlist(&app_handle, 1);
         }
         if let Some(time) = time {
@@ -1286,18 +1300,76 @@ fn reset_material() -> Result<serde_json::Value, String> {
     serde_json::to_value(material).map_err(|error| error.to_string())
 }
 
+/// Copies `list` with the supported `common` formats moved to the front,
+/// keeping the remaining formats in their original order.
+fn lead_common<'a>(list: &[&'a str], common: &[&'a str]) -> Vec<&'a str> {
+    let mut ordered: Vec<&'a str> = common
+        .iter()
+        .filter(|entry| list.contains(entry))
+        .copied()
+        .collect();
+    for entry in list {
+        if !ordered.contains(entry) {
+            ordered.push(entry);
+        }
+    }
+    ordered
+}
+
 /// Opens the file picker without an owner window: an owner would be disabled
 /// while the dialog runs, which races with the player's companion windows.
 #[tauri::command]
 async fn pick_video(app: AppHandle) -> Result<Option<String>, String> {
     use tauri_plugin_dialog::DialogExt;
+    // The engine hands container support to FFmpeg, so offer every extension
+    // the linked build can demux, split into category filters. The combined
+    // "All Media" filter leads (its first entry is the dialog's default
+    // extension); "All Files" is the escape hatch for anything else FFmpeg
+    // probes by content.
+    const PREFERRED: &[&str] = &[
+        "mp4", "mkv", "m4v", "mov", "webm", "avi", "flv", "wmv", "asf", "mpg", "mpeg", "m2ts",
+        "mts", "ts", "vob", "ogv", "3gp", "3g2", "rm", "rmvb", "divx", "mxf", "nut", "gif",
+    ];
+    let supported = formats::media_extensions();
+    let mut ordered: Vec<&str> = Vec::with_capacity(supported.len());
+    for extension in PREFERRED {
+        if supported
+            .binary_search_by(|candidate| candidate.as_str().cmp(*extension))
+            .is_ok()
+        {
+            ordered.push(extension);
+        }
+    }
+    for extension in supported {
+        if !PREFERRED.contains(&extension.as_str()) {
+            ordered.push(extension.as_str());
+        }
+    }
+    let mut video: Vec<&str> = Vec::new();
+    let mut audio: Vec<&str> = Vec::new();
+    let mut images: Vec<&str> = Vec::new();
+    for extension in &ordered {
+        if formats::is_audio_extension(extension) {
+            audio.push(extension);
+        } else if formats::is_image_extension(extension) {
+            images.push(extension);
+        } else {
+            video.push(extension);
+        }
+    }
+    // Lead each category filter with the everyday formats, then the long tail.
+    let video = lead_common(&video, formats::COMMON_VIDEO_EXTENSIONS);
+    let audio = lead_common(&audio, formats::COMMON_AUDIO_EXTENSIONS);
+    let images = lead_common(&images, formats::COMMON_IMAGE_EXTENSIONS);
     let (sender, receiver) = std::sync::mpsc::channel();
-    app.dialog()
-        .file()
-        .add_filter(
-            "Video",
-            &["mp4", "m4v", "mov", "webm", "mkv", "avi", "mpeg", "mpg", "ts"],
-        )
+    let mut dialog = app.dialog().file().add_filter("All Media", &ordered);
+    for (name, list) in [("Video", video), ("Audio", audio), ("Photos", images)] {
+        if !list.is_empty() {
+            dialog = dialog.add_filter(name, &list);
+        }
+    }
+    dialog
+        .add_filter("All Files", &["*"])
         .pick_file(move |path| {
             let _ = sender.send(path);
         });
@@ -1313,15 +1385,23 @@ async fn pick_video(app: AppHandle) -> Result<Option<String>, String> {
 
 struct PlaylistState(Mutex<Playlist>);
 static CURRENT_SOURCE: Mutex<String> = Mutex::new(String::new());
+static CURRENT_KIND: Mutex<MediaKind> = Mutex::new(MediaKind::Video);
+
+fn current_kind() -> MediaKind {
+    CURRENT_KIND
+        .lock()
+        .map(|kind| *kind)
+        .unwrap_or(MediaKind::Video)
+}
 
 fn load_source(app: &AppHandle, source: &str) -> Result<(), String> {
     if source.trim().is_empty() {
-        return Err("Choose a video source first.".to_string());
+        return Err("Choose a media source first.".to_string());
     }
     let source_lower = source.to_ascii_lowercase();
     if !source_lower.starts_with("http://") && !source_lower.starts_with("https://") {
         if !Path::new(source).is_file() {
-            return Err(format!("Video file does not exist: {source}"));
+            return Err(format!("Media file does not exist: {source}"));
         }
     }
     let state = app.state::<PlayerState>();
@@ -1330,8 +1410,7 @@ fn load_source(app: &AppHandle, source: &str) -> Result<(), String> {
         .lock()
         .map_err(|_| "Media engine state is unavailable.".to_string())?
         .load(MediaSource::new(source.to_string()))
-        .map_err(|error| format!("Could not load the video source: {error}"))?;
-    notify(app, "Video loaded", Some(library::file_name(source)));
+        .map_err(|error| format!("Could not load the media source: {error}"))?;
     Ok(())
 }
 
@@ -1354,6 +1433,9 @@ fn collect_tracks(runtime: &EngineRuntime) -> (Tracks, Tracks) {
 
 /// Selects the tracks a similar, previously configured video used.
 fn apply_inferred_tracks(app: &AppHandle, source: &str) {
+    if current_kind() != MediaKind::Video {
+        return;
+    }
     let state = app.state::<PlayerState>();
     let Ok(runtime) = state.runtime.lock() else {
         return;
@@ -1401,6 +1483,9 @@ fn remember_choice(
     audio_override: Option<usize>,
     subtitle_override: Option<usize>,
 ) {
+    if current_kind() != MediaKind::Video {
+        return;
+    }
     let source = CURRENT_SOURCE.lock().map(|source| source.clone()).unwrap_or_default();
     if source.is_empty() {
         return;
@@ -1438,14 +1523,52 @@ fn remember_choice(
 /// starts playing. Shared by the file picker, the playlist and autoplay.
 fn open_source(app: &AppHandle, source: &str) -> Result<(), String> {
     let settings = app.state::<SettingsStore>().get();
-    load_source(app, source)?;
+    // Load failures — an unsupported format, a missing file — surface as a
+    // notification instead of the controller's error strip, so a bad file
+    // never reads as a broken player.
+    if let Err(error) = load_source(app, source) {
+        notify(
+            app,
+            &format!("Could not open {}", library::file_name(source)),
+            Some(error),
+        );
+        return Ok(());
+    }
+    let kind = {
+        let state = app.state::<PlayerState>();
+        let runtime = state
+            .runtime
+            .lock()
+            .map_err(|_| "Media engine state is unavailable.".to_string())?;
+        let info = runtime.media_info();
+        formats::classify(source, info.as_ref())
+    };
+    if let Ok(mut current) = CURRENT_KIND.lock() {
+        *current = kind;
+    }
+    let _ = app.emit("player:kind", kind);
+    // Audio has no video output; hide the native surface so the previous
+    // video/image frame cannot linger behind the audio visualizer.
+    app.state::<Arc<VideoSurface>>()
+        .set_visible(kind != MediaKind::Audio);
+    notify(
+        app,
+        match kind {
+            MediaKind::Video => "Video loaded",
+            MediaKind::Audio => "Audio loaded",
+            MediaKind::Image => "Image loaded",
+        },
+        Some(library::file_name(source)),
+    );
     if let Ok(mut playlist) = app.state::<PlaylistState>().0.lock() {
         playlist.focus(source);
     }
     if let Ok(mut current) = CURRENT_SOURCE.lock() {
         *current = source.to_string();
     }
-    apply_inferred_tracks(app, source);
+    if kind == MediaKind::Video {
+        apply_inferred_tracks(app, source);
+    }
     {
         let state = app.state::<PlayerState>();
         let runtime = state
@@ -1467,9 +1590,13 @@ fn open_source(app: &AppHandle, source: &str) -> Result<(), String> {
             .map_err(|error| format!("Could not change playback speed: {error}"))?;
         // A seek after the first load flushes the subtitle path; without it the
         // default subtitle track stays silent until the tracks are reloaded.
-        runtime
-            .seek(MediaTime::from_micros(0), true)
-            .map_err(|error| format!("Could not seek: {error}"))?;
+        // Still images have no subtitle or timeline, and the seek would race
+        // the freshly decoded single frame out of the pipeline, so skip it.
+        if kind != MediaKind::Image {
+            runtime
+                .seek(MediaTime::from_micros(0), true)
+                .map_err(|error| format!("Could not seek: {error}"))?;
+        }
     }
     let _ = app.emit("player:opened", source);
     Ok(())
@@ -1718,12 +1845,18 @@ fn stream_label(runtime: &EngineRuntime, index: usize) -> Option<String> {
 }
 
 #[tauri::command]
+fn get_media_kind() -> MediaKind {
+    current_kind()
+}
+
+#[tauri::command]
 async fn get_tracks(state: State<'_, PlayerState>) -> Result<TrackList, String> {
     let runtime = state
         .runtime
         .lock()
         .map_err(|_| "Media engine state is unavailable.".to_string())?;
-    let subtitles_enabled = SUBTITLES_ENABLED.load(Ordering::Acquire);
+    let kind = current_kind();
+    let subtitles_enabled = SUBTITLES_ENABLED.load(Ordering::Acquire) && kind == MediaKind::Video;
     let mut list = TrackList {
         audio: Vec::new(),
         subtitles: Vec::new(),
@@ -1737,21 +1870,23 @@ async fn get_tracks(state: State<'_, PlayerState>) -> Result<TrackList, String> 
         .audio
         .or_else(|| info.audio.as_ref().map(|audio| audio.stream_index));
     for stream in info.streams {
-        let (target, selected) = match stream.kind {
-            StreamKind::Audio => (&mut list.audio, active_audio == Some(stream.stream_index)),
-            StreamKind::Subtitle => (
-                &mut list.subtitles,
-                subtitles_enabled && selection.subtitle == Some(stream.stream_index),
-            ),
-            StreamKind::Video => continue,
-        };
-        target.push(TrackEntry {
-            index: stream.stream_index,
-            codec: stream.codec,
-            language: stream.language,
-            title: stream.title,
-            selected,
-        });
+        match stream.kind {
+            StreamKind::Audio => list.audio.push(TrackEntry {
+                index: stream.stream_index,
+                codec: stream.codec,
+                language: stream.language,
+                title: stream.title,
+                selected: active_audio == Some(stream.stream_index),
+            }),
+            StreamKind::Subtitle if kind == MediaKind::Video => list.subtitles.push(TrackEntry {
+                index: stream.stream_index,
+                codec: stream.codec,
+                language: stream.language,
+                title: stream.title,
+                selected: subtitles_enabled && selection.subtitle == Some(stream.stream_index),
+            }),
+            StreamKind::Subtitle | StreamKind::Video => {}
+        }
     }
     Ok(list)
 }
@@ -1932,6 +2067,7 @@ pub fn run() {
             exit_fullscreen,
             get_dynamic_fullscreen,
             get_settings,
+            get_media_kind,
             set_subtitle_style,
             set_dynamic_fullscreen,
             get_tracks,

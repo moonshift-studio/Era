@@ -92,8 +92,8 @@ export default function TitleBar({
           <button
             type="button"
             className="flex h-7 w-7 cursor-pointer items-center justify-center rounded border-0 bg-transparent p-0 text-inherit hover:bg-[var(--glass-bg-hover)]"
-            aria-label="Open video"
-            title="Open video"
+            aria-label="Open media"
+            title="Open media"
             onClick={onOpen}
           >
             <FolderOpen size={16} aria-hidden="true" />

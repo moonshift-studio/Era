@@ -9,9 +9,13 @@ use ffmpeg::{
 /// Preview thumbnails are decoded this wide (height follows the video).
 const PREVIEW_WIDTH: u32 = 320;
 /// Frames decoded after a keyframe seek before settling for the latest one.
-const MAX_FRAMES_AFTER_SEEK: usize = 6;
-/// Cached thumbnails are bucketed to this many milliseconds.
-const CACHE_BUCKET_MS: i64 = 500;
+/// Seeks land on a keyframe, so reaching the requested time means decoding
+/// the rest of its GOP; the cap only bounds pathological streams.
+const MAX_FRAMES_AFTER_SEEK: usize = 512;
+/// Cached thumbnails are bucketed to this many milliseconds (rounded to the
+/// nearest bucket, so the preview stays within half a bucket of the point
+/// a click would seek to).
+const CACHE_BUCKET_MS: i64 = 250;
 const CACHE_LIMIT: usize = 400;
 
 #[derive(Clone)]
@@ -69,9 +73,14 @@ impl Thumbnailer {
         &self.source
     }
 
-    /// The frame at (or just after the nearest keyframe before) `seconds`.
+    /// The frame at (or just after) `seconds`.
+    ///
+    /// The seek lands on the keyframe at or before the target and decoding
+    /// continues until the frame's pts reaches it, matching how a click seek
+    /// plays out, so the preview shows the frame the seek will land on.
     pub fn frame_at(&mut self, seconds: f64) -> Result<PreviewFrame, String> {
-        let bucket = (seconds.max(0.0) * 1000.0) as i64 / CACHE_BUCKET_MS;
+        let bucket = ((seconds.max(0.0) * 1000.0) as i64 + CACHE_BUCKET_MS / 2)
+            / CACHE_BUCKET_MS;
         if let Some(frame) = self.cache.get(&bucket) {
             return Ok(frame.clone());
         }
@@ -85,12 +94,16 @@ impl Thumbnailer {
 
     fn decode_at(&mut self, seconds: f64) -> Result<PreviewFrame, String> {
         let target_micros = (seconds.max(0.0) * 1_000_000.0) as i64;
-        let seek_to = target_micros + self.start_micros;
+        // The engine treats scrubber seconds as absolute container
+        // timestamps (clamped to the stream start), so the preview must use
+        // the same convention or it would show a different moment than the
+        // click lands on for containers with a nonzero start time.
+        let seek_to = target_micros.max(self.start_micros);
         self.input
             .seek(seek_to, ..seek_to)
             .map_err(|error| format!("seek failed: {error}"))?;
         self.decoder.flush();
-        let target_pts = target_micros.rescale(Rational::new(1, 1_000_000), self.time_base);
+        let target_pts = seek_to.rescale(Rational::new(1, 1_000_000), self.time_base);
 
         let mut decoded = Video::empty();
         let mut have_frame = false;
@@ -106,11 +119,7 @@ impl Thumbnailer {
                 have_frame = true;
                 count += 1;
                 let pts = decoded.pts().unwrap_or(i64::MAX);
-                // Rebase: the target is relative to the container start.
-                let start = self
-                    .start_micros
-                    .rescale(Rational::new(1, 1_000_000), self.time_base);
-                if pts - start >= target_pts || count >= MAX_FRAMES_AFTER_SEEK {
+                if pts >= target_pts || count >= MAX_FRAMES_AFTER_SEEK {
                     break 'read;
                 }
             }
