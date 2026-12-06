@@ -15,7 +15,7 @@ use media_playback_engine::{
     core::{MediaTime, StreamKind},
     demuxer::{MediaSource, StreamSelection},
     engine::{EngineBuilder, EngineRuntime, PipelineBackends, PlaybackState},
-    events::PlaybackEvent,
+    events::{MediaInfo, PlaybackEvent},
     renderer::LatestFrameRenderer,
 };
 use formats::MediaKind;
@@ -170,6 +170,13 @@ fn setup(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
     SUBTITLES_ENABLED.store(saved.subtitles_enabled, Ordering::Release);
     app.manage(store);
     app.manage(ProfileStore::load(app.handle()));
+
+    // A launch with a media file argument ("Open with" / double click in
+    // Explorer) plays that file. The short delay lets the main window's
+    // webview attach its player event listeners before events fire.
+    if let Some(source) = media_arg(&std::env::args().collect::<Vec<_>>()) {
+        open_from_shell(app.handle().clone(), source, Duration::from_millis(700));
+    }
 
     let app_handle = app.handle().clone();
     app.state::<MenuGlassManager>().set_group_emitter(move || {
@@ -1097,10 +1104,30 @@ fn spawn_media_event_pump(app_handle: AppHandle) {
                         &format!("Could not open {}", library::file_name(&source)),
                         Some(message),
                     );
+                    // The demuxer never opened the file, so the player still
+                    // shows the previous source; the provisional kind
+                    // `open_source` announced for the failed file (say, image
+                    // controls) would now describe nothing on screen. Restore
+                    // the kind of the last source that actually probed.
+                    if CURRENT_SOURCE
+                        .lock()
+                        .map(|current| *current == source)
+                        .unwrap_or(false)
+                    {
+                        let kind = LAST_PROBED_KIND
+                            .lock()
+                            .map(|kind| *kind)
+                            .unwrap_or(MediaKind::Video);
+                        publish_kind(&app_handle, kind);
+                    }
                     None
                 }
                 PlaybackEvent::WorkerError { worker, message } => {
                     Some(format!("Media {worker} failed: {message}"))
+                }
+                PlaybackEvent::SourceInfo(info) => {
+                    on_source_probed(&app_handle, &info);
+                    None
                 }
                 PlaybackEvent::StateChanged { to, .. } => {
                     if to == PlaybackState::Seeking || to == PlaybackState::Loading {
@@ -1139,49 +1166,59 @@ fn spawn_time_pump(app_handle: AppHandle) {
         let mut last_position = -1.0_f64;
         let mut still_ticks = 0;
         loop {
-        std::thread::sleep(Duration::from_millis(250));
-        let mut finished = false;
-        let time = {
-            let state = app_handle.state::<PlayerState>();
-            // A seek holds the lock while it flushes; skip that tick.
-            let Ok(runtime) = state.runtime.try_lock() else {
-                continue;
+            std::thread::sleep(Duration::from_millis(250));
+            let mut finished = false;
+            let time = {
+                let state = app_handle.state::<PlayerState>();
+                // A seek holds the lock while it flushes; skip that tick.
+                let Ok(runtime) = state.runtime.try_lock() else {
+                    continue;
+                };
+                // Until the fresh probe lands, `media_info` still describes
+                // the previous file — its duration must not flash on the new
+                // source's timeline.
+                let current = CURRENT_SOURCE
+                    .lock()
+                    .map(|source| source.clone())
+                    .unwrap_or_default();
+                let time = runtime
+                    .media_info()
+                    .filter(|info| info.source_uri == current)
+                    .map(|info| PlayerTime {
+                        position: runtime.position().as_micros() as f64 / 1_000_000.0,
+                        duration: info.duration_micros.unwrap_or(0) as f64 / 1_000_000.0,
+                    });
+                // After demuxer EOF, a clock that stops advancing means playback
+                // has drained to the end.
+                if let Some(time) = &time {
+                    if (time.position - last_position).abs() < 0.001 {
+                        still_ticks += 1;
+                    } else {
+                        still_ticks = 0;
+                    }
+                    last_position = time.position;
+                    if DEMUX_EOF.load(Ordering::Acquire)
+                        && (still_ticks >= 3
+                            || (time.duration > 0.0 && time.position >= time.duration - 0.4))
+                        && runtime.playback_state() != PlaybackState::Paused
+                    {
+                        DEMUX_EOF.store(false, Ordering::Release);
+                        eprintln!("[autoplay] end reached at {:.2}/{:.2}", time.position, time.duration);
+                        let _ = runtime.pause();
+                        finished = true;
+                    }
+                }
+                time
             };
-            let time = runtime.media_info().map(|info| PlayerTime {
-                position: runtime.position().as_micros() as f64 / 1_000_000.0,
-                duration: info.duration_micros.unwrap_or(0) as f64 / 1_000_000.0,
-            });
-            // After demuxer EOF, a clock that stops advancing means playback
-            // has drained to the end.
-            if let Some(time) = &time {
-                if (time.position - last_position).abs() < 0.001 {
-                    still_ticks += 1;
-                } else {
-                    still_ticks = 0;
-                }
-                last_position = time.position;
-                if DEMUX_EOF.load(Ordering::Acquire)
-                    && (still_ticks >= 3
-                        || (time.duration > 0.0 && time.position >= time.duration - 0.4))
-                    && runtime.playback_state() != PlaybackState::Paused
-                {
-                    DEMUX_EOF.store(false, Ordering::Release);
-                    eprintln!("[autoplay] end reached at {:.2}/{:.2}", time.position, time.duration);
-                    let _ = runtime.pause();
-                    finished = true;
-                }
+            if finished
+                && app_handle.state::<SettingsStore>().get().autoplay
+                && current_kind() != MediaKind::Image
+            {
+                advance_playlist(&app_handle, 1);
             }
-            time
-        };
-        if finished
-            && app_handle.state::<SettingsStore>().get().autoplay
-            && current_kind() != MediaKind::Image
-        {
-            advance_playlist(&app_handle, 1);
-        }
-        if let Some(time) = time {
-            let _ = app_handle.emit("player:time", time);
-        }
+            if let Some(time) = time {
+                let _ = app_handle.emit("player:time", time);
+            }
         }
     });
 }
@@ -1386,12 +1423,114 @@ async fn pick_video(app: AppHandle) -> Result<Option<String>, String> {
 struct PlaylistState(Mutex<Playlist>);
 static CURRENT_SOURCE: Mutex<String> = Mutex::new(String::new());
 static CURRENT_KIND: Mutex<MediaKind> = Mutex::new(MediaKind::Video);
+/// Kind of the last source the engine actually probed — the content that is
+/// really on screen. The demuxer probe lands some time after `load`, so a
+/// failed load has to roll the kind back to this.
+static LAST_PROBED_KIND: Mutex<MediaKind> = Mutex::new(MediaKind::Video);
+/// Source whose probe announcement and remembered-track inference were
+/// already applied. Track/quality switches re-probe the same source and must
+/// not re-run either.
+static PROBED_SOURCE: Mutex<String> = Mutex::new(String::new());
 
 fn current_kind() -> MediaKind {
     CURRENT_KIND
         .lock()
         .map(|kind| *kind)
         .unwrap_or(MediaKind::Video)
+}
+
+/// Applies `kind` to the shared state: emits `player:kind` when it changed
+/// and toggles the native surface, so a video/image frame cannot linger
+/// behind the audio visualizer (or the visualizer over a video).
+fn publish_kind(app: &AppHandle, kind: MediaKind) {
+    let changed = CURRENT_KIND
+        .lock()
+        .map(|mut current| {
+            let changed = *current != kind;
+            *current = kind;
+            changed
+        })
+        .unwrap_or(false);
+    if changed {
+        let _ = app.emit("player:kind", kind);
+    }
+    app.state::<Arc<VideoSurface>>()
+        .set_visible(kind != MediaKind::Audio);
+}
+
+/// The demuxer finished probing `info`: the source is really loaded. The
+/// kind chosen in `open_source` was an extension guess that cannot see the
+/// container's actual streams (an audio-only `.ogg`/`.mp4`/`.mkv` looks like
+/// a video), so re-classify from the fresh probe and correct the UI when it
+/// differs. The first probe of each source also announces the load and
+/// applies remembered track choices — now against the file's own stream list
+/// instead of the previous file's.
+fn on_source_probed(app: &AppHandle, info: &MediaInfo) {
+    if !CURRENT_SOURCE
+        .lock()
+        .map(|current| *current == info.source_uri)
+        .unwrap_or(false)
+    {
+        // A newer load is already in flight; this probe is stale.
+        return;
+    }
+    let kind = formats::classify(&info.source_uri, Some(info));
+    if let Ok(mut last) = LAST_PROBED_KIND.lock() {
+        *last = kind;
+    }
+    let first_probe = PROBED_SOURCE
+        .lock()
+        .map(|mut probed| {
+            let first = *probed != info.source_uri;
+            if first {
+                *probed = info.source_uri.clone();
+            }
+            first
+        })
+        .unwrap_or(false);
+    publish_kind(app, kind);
+    if first_probe {
+        notify(
+            app,
+            match kind {
+                MediaKind::Video => "Video loaded",
+                MediaKind::Audio => "Audio loaded",
+                MediaKind::Image => "Image loaded",
+            },
+            Some(library::file_name(&info.source_uri)),
+        );
+        if kind == MediaKind::Video {
+            apply_inferred_tracks(app, &info.source_uri);
+        }
+    }
+}
+
+/// Extracts a playable media path from process arguments. "Open with" and
+/// double-click launches pass the file as a command-line argument; flag-like
+/// arguments and anything that is not a supported media file are ignored.
+fn media_arg(argv: &[String]) -> Option<String> {
+    argv.iter()
+        .skip(1)
+        .map(|arg| arg.trim_matches('"').to_string())
+        .find(|candidate| {
+            if candidate.starts_with('-') {
+                return false;
+            }
+            let path = Path::new(candidate);
+            path.is_file() && formats::is_media_file(path)
+        })
+}
+
+/// Opens a shell-provided media file off the calling thread, so the
+/// single-instance callback and setup stay responsive. `startup_delay` lets
+/// a fresh main window attach its player event listeners before events fire.
+fn open_from_shell(app: AppHandle, source: String, startup_delay: Duration) {
+    std::thread::spawn(move || {
+        std::thread::sleep(startup_delay);
+        if let Err(error) = open_source(&app, &source) {
+            eprintln!("Could not open '{source}' from the shell: {error}");
+        }
+    });
 }
 
 fn load_source(app: &AppHandle, source: &str) -> Result<(), String> {
@@ -1403,6 +1542,18 @@ fn load_source(app: &AppHandle, source: &str) -> Result<(), String> {
         if !Path::new(source).is_file() {
             return Err(format!("Media file does not exist: {source}"));
         }
+    }
+    // The mov demuxer opens HEIF containers, but this build cannot assemble a
+    // tiled HEIC image: the engine would render one 512x512 grid tile of the
+    // photo instead of the picture. Refuse it honestly instead.
+    if matches!(
+        formats::extension(source).as_deref(),
+        Some("heic") | Some("heif")
+    ) {
+        return Err(
+            "HEIC images are not supported by this build; convert the photo to JPG or PNG."
+                .to_string(),
+        );
     }
     let state = app.state::<PlayerState>();
     state
@@ -1519,8 +1670,10 @@ fn remember_choice(
     );
 }
 
-/// Loads `source`, applies remembered tracks and saved playback settings, and
-/// starts playing. Shared by the file picker, the playlist and autoplay.
+/// Loads `source`, applies the saved playback settings, and starts playing.
+/// Shared by the file picker, the playlist and autoplay. The probe of the new
+/// source lands later as a `SourceInfo` event (see `on_source_probed`), which
+/// announces the load, finalizes the media kind and applies remembered tracks.
 fn open_source(app: &AppHandle, source: &str) -> Result<(), String> {
     let settings = app.state::<SettingsStore>().get();
     // Load failures — an unsupported format, a missing file — surface as a
@@ -1534,15 +1687,12 @@ fn open_source(app: &AppHandle, source: &str) -> Result<(), String> {
         );
         return Ok(());
     }
-    let kind = {
-        let state = app.state::<PlayerState>();
-        let runtime = state
-            .runtime
-            .lock()
-            .map_err(|_| "Media engine state is unavailable.".to_string())?;
-        let info = runtime.media_info();
-        formats::classify(source, info.as_ref())
-    };
+    // The engine's load is asynchronous: the demuxer probe lands as a
+    // `SourceInfo` event, so `media_info` here still describes the PREVIOUS
+    // file (an mp4 opened after an mp3 would classify as audio and the audio
+    // screen would stick). Classify from the extension alone — exact for
+    // images and audio — and let the probe finalize the kind.
+    let kind = formats::classify(source, None);
     if let Ok(mut current) = CURRENT_KIND.lock() {
         *current = kind;
     }
@@ -1551,23 +1701,16 @@ fn open_source(app: &AppHandle, source: &str) -> Result<(), String> {
     // video/image frame cannot linger behind the audio visualizer.
     app.state::<Arc<VideoSurface>>()
         .set_visible(kind != MediaKind::Audio);
-    notify(
-        app,
-        match kind {
-            MediaKind::Video => "Video loaded",
-            MediaKind::Audio => "Audio loaded",
-            MediaKind::Image => "Image loaded",
-        },
-        Some(library::file_name(source)),
-    );
+    // Arm the probe announcement: re-opening the same file must announce
+    // again even though `PROBED_SOURCE` still names it from the last time.
+    if let Ok(mut probed) = PROBED_SOURCE.lock() {
+        probed.clear();
+    }
     if let Ok(mut playlist) = app.state::<PlaylistState>().0.lock() {
         playlist.focus(source);
     }
     if let Ok(mut current) = CURRENT_SOURCE.lock() {
         *current = source.to_string();
-    }
-    if kind == MediaKind::Video {
-        apply_inferred_tracks(app, source);
     }
     {
         let state = app.state::<PlayerState>();
@@ -2039,6 +2182,13 @@ fn toggle_fullscreen(app: tauri::AppHandle) -> Result<(), String> {
 pub fn run() {
     let state = PlayerState::new().expect("failed to initialize Era media engine");
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+            // A second launch ("Open with" on a media file while Era runs)
+            // hands its command line here; route the file into the player.
+            if let Some(source) = media_arg(&argv) {
+                open_from_shell(app.clone(), source, Duration::ZERO);
+            }
+        }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(state)
