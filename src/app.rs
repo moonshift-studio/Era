@@ -2,12 +2,16 @@
 //! frame to the reusable components in `ui/`. All custom elements live in
 //! their own modules; this file only orchestrates.
 
+mod library_jobs;
+
 use crate::player;
+use crate::player::transport::{Action, submit};
 use crate::settings::GlassSettings;
 use crate::state::{MediaKind, PlayerTime, Shared, ToastIcon};
 use crate::ui::{empty_state, library_page, pill, quick_menu, seek_preview, settings_window, skip_indicator, subtitles, title_bar, toasts, video_layer, visualizer};
 use rust_glass::input::Key;
 use rust_glass::prelude::*;
+#[cfg(windows)]
 use rust_glass::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Arc};
@@ -26,6 +30,8 @@ pub struct EraApp {
     first_paint: Option<crate::video::first_picture::Opening>,
     #[cfg(era_stream_uploads)]
     presentation: crate::video::first_picture::PresentationWarmup,
+    #[cfg(target_os = "linux")]
+    software: crate::software::Software,
     video: video_layer::VideoLayer,
     subtitle_ui: subtitles::SubtitleUi,
     preview_ui: seek_preview::PreviewUi,
@@ -45,15 +51,13 @@ pub struct EraApp {
     time: PlayerTime,
     title: String,
     error: Option<String>,
-    cue: Option<crate::state::Cue>,
     pub(crate) visualizer: visualizer::Visualizer,
     toasts: Vec<toasts::Toast>,
     settings: crate::settings::Settings,
     library_ui: library_page::LibraryUi,
     library_view: crate::media_library::LibraryView,
     library_cards: Vec<crate::media_library::ItemCard>,
-    library_seen: u64,
-    library_snapshot_at: f64,
+    library_jobs: library_jobs::LibraryJobs,
     folder_pick:
         Option<(Option<String>, crate::media_library::EntryKind, mpsc::Receiver<Option<std::path::PathBuf>>)>,
 }
@@ -69,6 +73,8 @@ impl EraApp {
             first_paint: None,
             #[cfg(era_stream_uploads)]
             presentation: Default::default(),
+            #[cfg(target_os = "linux")]
+            software: Default::default(),
             video: video_layer::VideoLayer::default(),
             subtitle_ui: subtitles::SubtitleUi::default(),
             preview_ui: seek_preview::PreviewUi::default(),
@@ -87,14 +93,12 @@ impl EraApp {
             time: PlayerTime::default(),
             title: String::new(),
             error: None,
-            cue: None,
             visualizer: Default::default(),
             toasts: Vec::new(),
             library_ui: library_page::LibraryUi::default(),
             library_view: crate::media_library::LibraryView::default(),
             library_cards: Vec::new(),
-            library_seen: 0,
-            library_snapshot_at: 0.0,
+            library_jobs: Default::default(),
             folder_pick: None,
         }
     }
@@ -103,6 +107,12 @@ impl EraApp {
         let (tx, rx) = mpsc::channel();
         self.startup = Some(tx);
         rx
+    }
+
+    fn release_startup(&mut self) {
+        if let Some(ready) = self.startup.take() {
+            let _ = ready.send(());
+        }
     }
 
     fn sync_settings(&mut self) {
@@ -130,7 +140,7 @@ impl EraApp {
     /// shortcuts mirror the old web UI.
     fn handle_media_keys(&mut self, ctx: &mut Context) {
         if ctx.input.take_key(Key::Space) {
-            let _ = player::toggle_playback(&self.shared);
+            submit(&self.shared, Action::Toggle);
         }
         // Arrow keys seek unless the timeline slider owns them.
         if !self.pill.timeline_focused {
@@ -138,18 +148,18 @@ impl EraApp {
             let right = ctx.input.key(Key::Right);
             if left || right {
                 let delta = if right { 1 } else { -1 };
-                if player::seek_relative(&self.shared, delta * 5_000_000, None).is_ok() {
+                if submit(&self.shared, Action::Relative(delta * 5_000_000)) {
                     self.skip_indicator.show_seconds(ctx.time, delta * 5);
                 }
             }
         }
         if ctx.input.take_key(Key::Char(',')) {
-            if player::seek_relative(&self.shared, 0, Some(-1)).is_ok() {
+            if submit(&self.shared, Action::Step(-1)) {
                 self.skip_indicator.show_frames(ctx.time, -1);
             }
         }
         if ctx.input.take_key(Key::Char('.')) {
-            if player::seek_relative(&self.shared, 0, Some(1)).is_ok() {
+            if submit(&self.shared, Action::Step(1)) {
                 self.skip_indicator.show_frames(ctx.time, 1);
             }
         }
@@ -183,8 +193,11 @@ impl EraApp {
             } else {
                 Color::BLACK
             };
+            let needs_fill = ctx.clear_color != backdrop;
             let mut painter = ctx.background();
-            painter.fill(video_area.expand(64.0), 0.0, backdrop);
+            if needs_fill {
+                painter.fill(video_area.expand(64.0), 0.0, backdrop);
+            }
             self.video.draw(&mut painter, video_area, fit);
         };
         if self.kind == MediaKind::Audio {
@@ -211,9 +224,9 @@ impl App for EraApp {
             drop(self.first_paint.take());
             self.presentation.release();
         }
-        if let Some(ready) = self.startup.take() {
-            let _ = ready.send(());
-        }
+        // The unpatched developer build has no presentation callback.
+        #[cfg(not(any(target_os = "linux", era_stream_uploads)))]
+        self.release_startup();
         // Folder enumeration, preview workers and update checks are not
         // needed to decode the first picture or create the window.
         player::spawn_background_pumps(self.shared.clone());
@@ -221,6 +234,25 @@ impl App for EraApp {
         ctx.clear_color = Color::BLACK;
     }
 
+    #[cfg(any(target_os = "linux", era_stream_uploads))]
+    fn redraw_complete(&mut self) {
+        // Shader warmup and the first compositor resize can take hundreds
+        // of milliseconds. Keep the primed picture and audio clock paused
+        // through the hidden setup frame and the first visible redraw.
+        self.release_startup();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn window_created(&mut self, window: &Arc<rust_glass::winit::window::Window>) {
+        crate::window_frame::attach(window);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn software_frame(&mut self, target: rust_glass::app::SoftwareTarget<'_>, size: (u32, u32), rgba: &[u8]) -> bool {
+        self.software.present(target, size, rgba)
+    }
+
+    #[cfg(windows)]
     fn window_created(&mut self, window: &rust_glass::winit::window::Window) {
         window.set_decorations(false);
         if let Ok(handle) = window.window_handle() {
@@ -276,7 +308,17 @@ impl App for EraApp {
         if self.shared.show_request.swap(false, Ordering::Acquire) {
             player::focus_window(&self.shared);
         }
+        #[cfg(windows)]
         player::sync_window_chrome(&self.shared);
+
+        #[cfg(target_os = "linux")]
+        {
+            crate::window_frame::resize_edges(ctx);
+            if crate::sources::take_keyring_warning() {
+                self.shared.toast(ToastIcon::Warning, "Desktop keyring unavailable",
+                    Some("New credentials will only last for this session.".into()));
+            }
+        }
 
         // Theme follows the glass settings every frame.
         self.sync_settings();
@@ -310,6 +352,7 @@ impl App for EraApp {
         }
         let browsing = self.shared.library_open.load(Ordering::Acquire);
         if !browsing {
+            self.library_ui.release_images(ctx);
             self.video.sync(ctx, &self.shared.video);
         }
 
@@ -324,7 +367,6 @@ impl App for EraApp {
         self.title = crate::playback::current_title(&self.shared)
             .unwrap_or_else(|| crate::library::file_name(&source));
         self.error = self.shared.error.lock().ok().and_then(|error| error.clone());
-        self.cue = self.shared.cue.lock().ok().and_then(|cue| cue.clone());
         self.visualizer.sync(
             ctx,
             &self.shared,
@@ -389,14 +431,14 @@ impl App for EraApp {
             || ctx.popup_open(crate::ui::quick_settings_id())
             || ctx.popup_open(crate::ui::quick_language_id());
         let fit = self.draw_backdrop(ctx, video_area, menu_open);
-        self.subtitle_ui.draw(
-            ctx,
-            &self.cue,
-            &self.settings.subtitle_style,
-            self.shared.subtitles_enabled.load(Ordering::Acquire) && self.kind == MediaKind::Video,
-            video_area,
-            fit,
-        );
+        let subtitles = if self.kind == MediaKind::Video
+            && self.shared.subtitles_enabled.load(Ordering::Acquire)
+        {
+            self.shared.subtitles.lock().map(|state| state.clone()).unwrap_or_default()
+        } else {
+            Default::default()
+        };
+        self.subtitle_ui.draw(ctx, &subtitles, &self.settings.subtitle_style, video_area, fit);
         if self.video.has_picture() && !menu_open {
             let toast_height = self.toasts.len() as f32 * toasts::ROW;
             self.video.zoom.draw_feedback(ctx, video_area, toast_height);
@@ -513,16 +555,9 @@ impl EraApp {
     /// Re-snapshots the library store when it changed or on a slow timer, so
     /// "Continue watching" keeps up with progress recorded during playback.
     fn refresh_library(&mut self, ctx: &mut Context) {
-        let version = self.shared.library.version();
-        let changed = version != self.library_seen || self.library_snapshot_at == 0.0;
-        if changed {
-            self.library_seen = version;
-            self.library_view = self.shared.library.view();
-        }
-        if changed || ctx.time - self.library_snapshot_at > LIBRARY_REFRESH {
-            self.library_snapshot_at = ctx.time;
-            self.library_cards = self.shared.library.continue_watching(crate::media_library::CONTINUE_LIMIT);
-        }
+        self.library_jobs.refresh(
+            &self.shared, ctx, &mut self.library_ui, &mut self.library_view, &mut self.library_cards,
+        );
         if let Some((series, kind, receiver)) = &self.folder_pick {
             match receiver.try_recv() {
                 Ok(Some(path)) => {
@@ -536,11 +571,11 @@ impl EraApp {
                     // that series.
                     let suggested = crate::media_library::infer_series_name(&path);
                     let series =
-                        context.or_else(|| self.shared.library.series_id_by_name(&suggested));
+                        context.or_else(|| self.library_view.series_id_by_name(&suggested));
                     self.library_ui.begin_add(path, series, suggested, kind);
                 }
-                Ok(None) => self.folder_pick = None,
-                Err(_) => {}
+                Ok(None) | Err(mpsc::TryRecvError::Disconnected) => self.folder_pick = None,
+                Err(mpsc::TryRecvError::Empty) => {}
             }
         }
     }
@@ -559,10 +594,12 @@ impl EraApp {
                         crate::media_library::EntryKind::Season,
                         receiver,
                     ));
+                    let shared = self.shared.clone();
                     std::thread::spawn(move || {
-                        let picked =
-                            rfd::FileDialog::new().set_title("Choose a season folder").pick_folder();
+                        let dialog = rfd::FileDialog::new().set_title("Choose a season folder");
+                        let picked = crate::dialogs::pick_folder(dialog);
                         let _ = sender.send(picked);
+                        shared.wake();
                     });
                 }
                 library_page::Action::PickMovieFile { series } => {
@@ -572,31 +609,37 @@ impl EraApp {
                         crate::media_library::EntryKind::Movie,
                         receiver,
                     ));
+                    let shared = self.shared.clone();
                     std::thread::spawn(move || {
-                        let picked = player::media_file_dialog("Choose a movie").pick_file();
+                        let dialog = player::media_file_dialog("Choose a movie");
+                        let picked = crate::dialogs::pick_file(dialog);
                         let _ = sender.send(picked);
+                        shared.wake();
                     });
                 }
                 library_page::Action::Add { series, new_name, kind, path } => {
-                    let target = match &series {
-                        Some(id) => crate::media_library::SeriesTarget::Existing(id.clone()),
-                        None => crate::media_library::SeriesTarget::New(new_name.clone()),
-                    };
-                    match self.shared.library.add_folder(&target, kind, &path) {
-                        Ok(()) => self
-                            .shared
-                            .notify("Added to library", Some(crate::library::file_name(&path))),
-                        Err(error) => self.shared.toast(
-                            ToastIcon::Warning,
-                            "Could not add to the library",
-                            Some(error),
-                        ),
-                    }
+                    self.library_jobs.submit(&self.shared, move |shared| {
+                        let target = match series {
+                            Some(id) => crate::media_library::SeriesTarget::Existing(id),
+                            None => crate::media_library::SeriesTarget::New(new_name),
+                        };
+                        match shared.library.add_folder(&target, kind, &path) {
+                            Ok(()) => shared
+                                .notify("Added to library", Some(crate::library::file_name(&path))),
+                            Err(error) => shared.toast(
+                                ToastIcon::Warning,
+                                "Could not add to the library",
+                                Some(error),
+                            ),
+                        }
+                    });
                     self.library_ui.close_add();
                 }
                 library_page::Action::CancelAdd => self.library_ui.close_add(),
                 library_page::Action::RenameSeries { id, name } => {
-                    self.shared.library.rename_series(&id, &name);
+                    self.library_jobs.submit(&self.shared, move |shared| {
+                        shared.library.rename_series(&id, &name);
+                    });
                     self.library_ui.close_rename();
                 }
                 library_page::Action::CancelRename => self.library_ui.close_rename(),
@@ -634,34 +677,46 @@ impl EraApp {
                     ));
                 }
                 library_page::Action::MarkJellyfinPlayed { source, item_id } => {
-                    self.shared.jellyfin.mark_played(&source, &item_id);
-                    self.shared.notify("Marked as played", None);
+                    self.library_jobs.submit(&self.shared, move |shared| {
+                        shared.jellyfin.mark_played(&source, &item_id);
+                        shared.notify("Marked as played", None);
+                    });
                 }
                 library_page::Action::MarkJellyfinUnplayed { source, item_id } => {
-                    self.shared.jellyfin.mark_unplayed(&source, &item_id);
-                    self.shared.notify("Marked as unplayed", None);
+                    self.library_jobs.submit(&self.shared, move |shared| {
+                        shared.jellyfin.mark_unplayed(&source, &item_id);
+                        shared.notify("Marked as unplayed", None);
+                    });
                 }
                 library_page::Action::RemoveSeries(id) => {
-                    self.shared.library.remove_series(&id);
-                    self.shared.notify("Series removed", None);
+                    self.library_jobs.submit(&self.shared, move |shared| {
+                        shared.library.remove_series(&id);
+                        shared.notify("Series removed", None);
+                    });
                 }
                 library_page::Action::RemoveEntry { series, entry } => {
-                    self.shared.library.remove_entry(&series, &entry);
-                    self.shared.notify("Folder removed", None);
+                    self.library_jobs.submit(&self.shared, move |shared| {
+                        shared.library.remove_entry(&series, &entry);
+                        shared.notify("Folder removed", None);
+                    });
                 }
                 library_page::Action::RefreshEntry { series, entry } => {
-                    match self.shared.library.refresh_entry(&series, &entry) {
-                        Ok(true) => self.shared.notify("Folder refreshed", None),
-                        Ok(false) => self.shared.notify("Folder already up to date", None),
-                        Err(error) => self.shared.toast(
-                            ToastIcon::Warning,
-                            "Could not refresh folder",
-                            Some(error),
-                        ),
-                    }
+                    self.library_jobs.submit(&self.shared, move |shared| {
+                        match shared.library.refresh_entry(&series, &entry) {
+                            Ok(true) => shared.notify("Folder refreshed", None),
+                            Ok(false) => shared.notify("Folder already up to date", None),
+                            Err(error) => shared.toast(
+                                ToastIcon::Warning,
+                                "Could not refresh folder",
+                                Some(error),
+                            ),
+                        }
+                    });
                 }
                 library_page::Action::ReorderEntries { series, order } => {
-                    self.shared.library.reorder_entries(&series, &order);
+                    self.library_jobs.submit(&self.shared, move |shared| {
+                        shared.library.reorder_entries(&series, &order);
+                    });
                 }
             }
         }

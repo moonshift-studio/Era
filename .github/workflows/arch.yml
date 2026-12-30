@@ -1,0 +1,71 @@
+name: Arch Linux
+
+on:
+  pull_request:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  arch:
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install build and runtime dependencies
+        run: |
+          pacman -Syu --noconfirm --needed git rust clang jq ffmpeg alsa-lib \
+            libx11 libxcursor libxi libxrandr libxkbcommon libxkbcommon-x11 wayland fontconfig \
+            vulkan-icd-loader vulkan-swrast libsecret shared-mime-info xdg-utils \
+            xdg-desktop-portal desktop-file-utils xorg-server-xvfb xorg-xauth \
+            xdotool xorg-xprop xdg-desktop-portal-gtk ttf-dejavu dbus weston
+          useradd -m builder
+      - uses: actions/checkout@v4
+        with:
+          path: Era
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: moonshift-studio/Photon
+          ref: 3342c4adc2571ab19000678e364a58fc5952452c
+          path: Video Rendering Pipeline
+          persist-credentials: false
+      - name: Test, build and package as an unprivileged user
+        working-directory: Era
+        run: |
+          chown -R builder:builder .
+          if [[ $GITHUB_REF_TYPE == tag ]]; then export RELEASE_TAG="$GITHUB_REF_NAME"; fi
+          runtime=$(runuser -u builder -- mktemp -d)
+          tests=(runuser -u builder -- env "XDG_RUNTIME_DIR=$runtime"
+                 CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+                 scripts/linux test --release)
+          "${tests[@]}"
+          "${tests[@]}" -- --ignored ui::video_layer::tests:: native_picture_survives startup_waits_for_redraw --test-threads=1 --nocapture
+          runuser -u builder -- ffmpeg -nostdin -loglevel error -f lavfi \
+            -i testsrc2=size=640x360:rate=24:duration=4 -c:v mpeg4 "$runtime/seek.mp4"
+          export ERA_BENCH_VIDEO="$runtime/seek.mp4"
+          "${tests[@]}" -- --ignored seek_burst_selects subtitle_events_follow --test-threads=1
+          runuser -u builder -- scripts/linux build --release
+          runuser -u builder -- packaging/arch/build
+          runuser -u builder -- packaging/arch/test-publish
+      - name: Check installation, reinstallation and removal in this container
+        working-directory: Era
+        run: |
+          pacman -U --noconfirm packaging/dist/arch/*.pkg.tar.zst
+          pacman -Qk moonshift-era-bin
+          runuser -u builder -- packaging/arch/smoke
+          runuser -u builder -- packaging/arch/smoke-wayland
+          pacman -U --noconfirm packaging/dist/arch/*.pkg.tar.zst
+          pacman -R --noconfirm moonshift-era-bin
+          test ! -e /usr/bin/moonshift-era
+          test ! -e /usr/share/applications/studio.moonshift.Era.desktop
+      - uses: actions/upload-artifact@v4
+        with:
+          name: arch-x86_64
+          path: Era/packaging/dist/arch/
+          include-hidden-files: true
+          if-no-files-found: error

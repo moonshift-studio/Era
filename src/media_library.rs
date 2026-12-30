@@ -9,7 +9,7 @@
 use crate::metadata::{EpisodeUpdate, MetadataTask, Person, Ratings, SeasonItem, TitleMetadata};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
     sync::Mutex,
@@ -116,6 +116,25 @@ struct Saved {
     /// library are harmless and simply ignored.
     #[serde(default)]
     progress: BTreeMap<String, Progress>,
+    // Cache just the active file and the bounded "Continue watching" row.
+    // Neither affects the on-disk format or survives a change to the tree.
+    #[serde(skip)]
+    registration: Option<(u64, String, usize)>,
+    #[serde(skip)]
+    recent: Option<Recent>,
+}
+
+struct Recent {
+    version: u64,
+    limit: usize,
+    cards: Vec<ItemCard>,
+}
+
+impl Progress {
+    fn resumable(self) -> bool {
+        !self.finished && self.position >= MIN_RESUME_SECONDS
+            && (self.duration <= 0.0 || self.position < self.duration * FINISHED_RATIO)
+    }
 }
 
 /// Which series a new folder lands in.
@@ -137,6 +156,7 @@ pub struct ItemCard {
 
 #[derive(Clone, Debug, Default)]
 pub struct EntryView {
+    pub revision: u64,
     pub id: String,
     pub kind: EntryKind,
     pub name: String,
@@ -183,6 +203,73 @@ pub struct LibraryView {
     pub series: Vec<SeriesView>,
 }
 
+impl LibraryView {
+    /// Finds a registered series by name, for matching a new folder's
+    /// parent folder to the series it probably belongs to.
+    pub fn series_id_by_name(&self, name: &str) -> Option<String> {
+        let name = name.trim().to_lowercase();
+        if name.is_empty() {
+            return None;
+        }
+        self.series
+            .iter()
+            .find(|series| series.name.trim().to_lowercase() == name)
+            .map(|series| series.id.clone())
+    }
+}
+
+/// The progress bars and resume buttons for one browser snapshot.
+/// Drawing a card never needs the library mutex.
+#[derive(Default)]
+pub struct ProgressView {
+    pub targets: HashMap<String, (String, f64, bool)>,
+    pub positions: BTreeMap<String, Progress>,
+}
+
+/// First in-progress episode, then the first unplayed one, then a rewatch.
+fn resume_target(series: &Series, positions: &BTreeMap<String, Progress>) -> Option<(String, f64, bool)> {
+    let mut fresh = None;
+    let mut items = series.entries.iter().flat_map(|entry| &entry.items);
+    let first = items.clone().next()?;
+    for item in &mut items {
+        match positions.get(&item.path) {
+            Some(progress) if progress.resumable() => return Some((item.path.clone(), progress.position, true)),
+            None if fresh.is_none() => fresh = Some(item),
+            _ => {}
+        }
+    }
+    Some((fresh.unwrap_or(first).path.clone(), 0.0, false))
+}
+
+/// Resume the current pass after a probe instead of rechecking every
+/// earlier file on disk before each new episode.
+#[derive(Default)]
+struct ProbeCursor {
+    series: usize,
+    entry: usize,
+    item: usize,
+}
+
+impl ProbeCursor {
+    fn next<'a>(&mut self, state: &'a Saved) -> Option<&'a MediaItem> {
+        loop {
+            let series = state.series.get(self.series)?;
+            if let Some(entry) = series.entries.get(self.entry) {
+                if let Some(item) = entry.items.get(self.item) {
+                    self.item += 1;
+                    return Some(item);
+                }
+                self.item = 0;
+                self.entry += 1;
+            } else {
+                self.item = 0;
+                self.entry = 0;
+                self.series += 1;
+            }
+        }
+    }
+}
+
 /// A file waiting for its metadata and thumbnail.
 pub struct ProbeTask {
     pub path: String,
@@ -218,7 +305,11 @@ pub struct LibraryStore {
     art_dir: Option<PathBuf>,
     state: Mutex<Saved>,
     last_save: Mutex<u128>,
+    saving: Mutex<()>,
     pending_progress: AtomicBool,
+    progress_version: AtomicU64,
+    pub(crate) probe_wake: crate::state::WorkerSignal,
+    pub(crate) online_wake: crate::state::WorkerSignal,
     version: AtomicU64,
 }
 
@@ -253,7 +344,11 @@ impl LibraryStore {
             art_dir,
             state: Mutex::new(saved),
             last_save: Mutex::new(0),
+            saving: Mutex::new(()),
             pending_progress: AtomicBool::new(false),
+            progress_version: AtomicU64::new(0),
+            probe_wake: Default::default(),
+            online_wake: Default::default(),
             version: AtomicU64::new(0),
         };
         if changed {
@@ -273,15 +368,18 @@ impl LibraryStore {
         };
         let mut changed = false;
         for (id, folder) in folders {
-            let files = scan_folder(Path::new(&folder));
+            // A disconnected share is not an empty season.
+            let Ok(files) = scan_folder_checked(Path::new(&folder)) else { continue };
             let Ok(mut state) = self.state.lock() else { return };
             if let Some(entry) = state.series.iter_mut().flat_map(|series| &mut series.entries)
-                .find(|entry| entry.id == id && entry.folder == folder) {
-                changed |= merge_scan(entry, files);
+                .find(|entry| entry.id == id && entry.folder == folder)
+                && merge_scan(entry, files)
+            {
+                changed = true;
+                self.bump();
             }
         }
         if changed {
-            self.bump();
             self.save();
         }
     }
@@ -317,13 +415,16 @@ impl LibraryStore {
             else {
                 return Ok(false);
             };
-            if entry.folder != folder {
+            if entry.folder != folder || entry.kind != EntryKind::Season {
                 return Ok(false);
             }
-            merge_scan(entry, files)
+            let changed = merge_scan(entry, files);
+            if changed {
+                self.bump();
+            }
+            changed
         };
         if changed {
-            self.bump();
             self.save();
         }
         Ok(changed)
@@ -336,6 +437,8 @@ impl LibraryStore {
 
     fn bump(&self) {
         self.version.fetch_add(1, Ordering::Release);
+        self.probe_wake.wake();
+        self.online_wake.wake();
     }
 
     /// Where downloaded online artwork is cached.
@@ -343,7 +446,7 @@ impl LibraryStore {
         self.art_dir.clone()
     }
 
-    /// The whole tree as the page draws it, without progress (queried live).
+    /// The whole tree as the page draws it. Progress has a separate revision.
     pub fn view(&self) -> LibraryView {
         let state = self.state.lock().ok();
         let Some(state) = state else { return LibraryView::default() };
@@ -441,6 +544,7 @@ impl LibraryStore {
                                     entry.name.clone()
                                 };
                                 EntryView {
+                                    revision: self.version(),
                                     id: entry.id.clone(),
                                     kind: entry.kind,
                                     name: entry_name,
@@ -497,8 +601,9 @@ impl LibraryStore {
     /// instead of duplicated.
     pub fn add_folder(&self, target: &SeriesTarget, kind: EntryKind, path: &str) -> Result<(), String> {
         let path_buf = PathBuf::from(path);
-        let mut state = self.state.lock().map_err(|_| "Library is unavailable")?;
-        let entry = match kind {
+        // Build the candidate before taking the tree lock. A slow drive
+        // must not block progress, thumbnails or other library readers.
+        let mut entry = match kind {
             EntryKind::Movie if path_buf.is_file() => {
                 if crate::formats::classify(path, None) != crate::formats::MediaKind::Video {
                     return Err(format!("Not a video file: {path}"));
@@ -535,40 +640,36 @@ impl LibraryStore {
                 if !path_buf.is_dir() {
                     return Err(format!("Not a folder: {path}"));
                 }
-                let display = crate::library::file_name(path);
-                let entry_name = match kind {
-                    EntryKind::Movie => display.clone(),
-                    EntryKind::Season => {
-                        if display.to_ascii_lowercase().contains("season")
-                            || display.to_ascii_lowercase().contains("special")
-                        {
-                            display.clone()
-                        } else {
-                            next_season_name(&state.series, target)
-                        }
-                    }
-                };
+                let items = scan_folder_checked(&path_buf)
+                    .map_err(|error| format!("Could not read {path}: {error}"))?;
                 Entry {
                     id: fresh_id(),
                     kind,
                     folder: path.to_string(),
-                    name: entry_name,
-                    items: scan_folder(&path_buf),
+                    name: crate::library::file_name(path),
+                    items,
                     meta: TitleMetadata::default(),
                 }
             }
         };
-        // Refreshing an existing path keeps it where it is.
-        for series in &mut state.series {
-            for entry in &mut series.entries {
-                if paths_equal(&entry.folder, path) {
-                    entry.kind = kind;
-                    rescan(entry);
-                    self.bump();
-                    drop(state);
-                    self.save();
-                    return Ok(());
-                }
+        let mut state = self.state.lock().map_err(|_| "Library is unavailable")?;
+        // Refreshing an existing path keeps it where it is. Reuse the scan.
+        if let Some(existing) = state.series.iter_mut().flat_map(|series| &mut series.entries)
+            .find(|existing| paths_equal(&existing.folder, path))
+        {
+            existing.kind = kind;
+            if kind == EntryKind::Season {
+                merge_scan(existing, entry.items);
+            }
+            self.bump();
+            drop(state);
+            self.save();
+            return Ok(());
+        }
+        if kind == EntryKind::Season {
+            let lower = entry.name.to_ascii_lowercase();
+            if !lower.contains("season") && !lower.contains("special") {
+                entry.name = next_season_name(&state.series, target);
             }
         }
         match target {
@@ -629,39 +730,18 @@ impl LibraryStore {
         }
     }
 
-    /// The episode to offer for a series: the first one in progress, else
-    /// the first unwatched one, else the first file for a rewatch. Returns
-    /// `(path, position, resuming)`.
-    pub fn resume_target(&self, series_id: &str) -> Option<(String, f64, bool)> {
-        let state = self.state.lock().ok()?;
-        let series = state.series.iter().find(|series| series.id == series_id)?;
-        let mut fresh: Option<String> = None;
-        for entry in &series.entries {
-            for item in &entry.items {
-                match state.progress.get(&item.path) {
-                    Some(progress)
-                        if !progress.finished
-                            && progress.position >= MIN_RESUME_SECONDS
-                            && (progress.duration <= 0.0
-                                || progress.position < progress.duration * FINISHED_RATIO) =>
-                    {
-                        return Some((item.path.clone(), progress.position, true));
-                    }
-                    Some(_) => {}
-                    None if fresh.is_none() => fresh = Some(item.path.clone()),
-                    None => {}
-                }
-            }
-        }
-        let path = fresh.or_else(|| {
-            series
-                .entries
-                .iter()
-                .flat_map(|entry| entry.items.iter())
-                .next()
-                .map(|item| item.path.clone())
-        })?;
-        Some((path, 0.0, false))
+    pub fn progress_version(&self) -> u64 {
+        self.progress_version.load(Ordering::Acquire)
+    }
+
+    /// Called by the browser worker, never from a paint callback.
+    pub fn progress_view(&self) -> ProgressView {
+        let Ok(state) = self.state.lock() else { return ProgressView::default() };
+        let targets = state.series.iter().filter_map(|series| {
+            let target = resume_target(series, &state.progress)?;
+            Some((series.id.clone(), target))
+        }).collect();
+        ProgressView { targets, positions: state.progress.clone() }
     }
 
     pub fn remove_series(&self, id: &str) {
@@ -679,6 +759,7 @@ impl LibraryStore {
                     .filter_map(|item| item.thumb.clone())
                     .collect();
             }
+            self.bump();
             thumbs
         };
         // Bump and save even when no thumbnails existed: skipping the save
@@ -686,7 +767,6 @@ impl LibraryStore {
         for thumb in thumbs {
             let _ = std::fs::remove_file(thumb);
         }
-        self.bump();
         self.save();
     }
 
@@ -732,12 +812,12 @@ impl LibraryStore {
                 let entry = series.entries.remove(position);
                 thumbs = entry.items.iter().filter_map(|item| item.thumb.clone()).collect();
             }
+            self.bump();
             thumbs
         };
         for thumb in thumbs {
             let _ = std::fs::remove_file(thumb);
         }
-        self.bump();
         self.save();
     }
 
@@ -747,22 +827,45 @@ impl LibraryStore {
         let Ok(mut state) = self.state.lock() else {
             return;
         };
-        if !state.series.iter().any(|series| {
-            series.entries.iter().any(|entry| entry.items.iter().any(|item| item.path == path))
-        }) {
+        let version = self.version();
+        let registrations = match &state.registration {
+            Some((v, file, count)) if *v == version && file == path => *count,
+            _ => {
+                let found = state.series.iter().flat_map(|series| &series.entries)
+                    .flat_map(|entry| &entry.items).filter(|item| item.path == path).count();
+                state.registration = Some((version, path.to_owned(), found));
+                found
+            }
+        };
+        if registrations == 0 {
             return;
         }
         let finished = duration > 0.0 && position >= duration * FINISHED_RATIO;
         let now = unix_seconds();
-        let entry = state.progress.entry(path.to_string()).or_default();
-        if entry.position == position && entry.duration == duration && entry.finished == finished {
+        let next = Progress { position, duration, updated: now, finished };
+        let previous = state.progress.get(path).copied().unwrap_or_default();
+        if previous.position == position && previous.duration == duration && previous.finished == finished {
             return;
         }
+        // Cards hold metadata only. Advancing the most recent item cannot
+        // change their order, and the progress bars are always read live.
+        if previous.resumable() != next.resumable()
+            || (next.resumable() && (now < previous.updated
+                || (now > previous.updated && (registrations > 1 || state.recent.as_ref()
+                    .and_then(|recent| recent.cards.first()).is_some_and(|card| card.path != path)))))
+        {
+            state.recent = None;
+        }
+        if let Some(entry) = state.progress.get_mut(path) {
+            *entry = next;
+        } else {
+            state.progress.insert(path.to_owned(), next);
+        }
         self.pending_progress.store(true, Ordering::Release);
-        let changed = entry.finished != finished
-            || (entry.position - position).abs() > 0.25
-            || now.saturating_sub(entry.updated) >= 5;
-        *entry = Progress { position, duration, updated: now, finished };
+        self.progress_version.fetch_add(1, Ordering::Release);
+        let changed = previous.finished != finished
+            || (previous.position - position).abs() > 0.25
+            || now.saturating_sub(previous.updated) >= 5;
         drop(state);
         let last_save = self.last_save.lock().map(|slot| *slot).unwrap_or(0);
         let save_due = now_millis().saturating_sub(last_save) > SAVE_DEBOUNCE_MILLIS;
@@ -786,82 +889,85 @@ impl LibraryStore {
     /// effectively at the start or the video was already finished.
     pub fn resume_seconds(&self, path: &str) -> Option<f64> {
         let progress = self.progress_for(path)?;
-        if progress.finished || progress.position < MIN_RESUME_SECONDS {
-            return None;
-        }
-        if progress.duration > 0.0 && progress.position >= progress.duration * FINISHED_RATIO {
-            return None;
-        }
-        Some(progress.position)
+        progress.resumable().then_some(progress.position)
     }
 
     /// Videos to offer in the "Continue watching" row, newest activity first.
     pub fn continue_watching(&self, limit: usize) -> Vec<ItemCard> {
-        let Ok(state) = self.state.lock() else {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let Ok(mut state) = self.state.lock() else {
             return Vec::new();
         };
-        let mut candidates: Vec<(u64, ItemCard)> = Vec::new();
+        let version = self.version();
+        if let Some(recent) = &state.recent
+            && recent.version == version && recent.limit >= limit
+        {
+            return recent.cards[..limit.min(recent.cards.len())].to_vec();
+        }
+        // Rank references first. Ties retain the original series/episode
+        // order, including when multiple events share the same second.
+        let mut candidates = Vec::new();
         for series in &state.series {
             for entry in &series.entries {
                 for item in &entry.items {
-                    let Some(progress) = state.progress.get(&item.path) else {
-                        continue;
-                    };
-                    if progress.finished
-                        || progress.position < MIN_RESUME_SECONDS
-                        || (progress.duration > 0.0
-                            && progress.position >= progress.duration * FINISHED_RATIO)
+                    if let Some(progress) = state.progress.get(&item.path)
+                        && progress.resumable()
                     {
-                        continue;
+                        let key = (std::cmp::Reverse(progress.updated), candidates.len());
+                        candidates.push((key, item, &series.name));
                     }
-                    candidates.push((
-                        progress.updated,
-                        ItemCard {
-                            path: item.path.clone(),
-                            title: item.name.clone(),
-                            detail: series.name.clone(),
-                            thumb: item.thumb.clone(),
-                            overview: item.overview.clone(),
-                            episode_number: item.episode_number,
-                        },
-                    ));
                 }
             }
         }
-        candidates.sort_by_key(|(updated, _)| std::cmp::Reverse(*updated));
-        candidates.truncate(limit);
-        candidates.into_iter().map(|(_, card)| card).collect()
+        if candidates.len() > limit {
+            candidates.select_nth_unstable_by_key(limit, |(key, ..)| *key);
+            candidates.truncate(limit);
+        }
+        candidates.sort_unstable_by_key(|(key, ..)| *key);
+        let cards: Vec<_> = candidates.into_iter().map(|(_, item, series)| ItemCard {
+            path: item.path.clone(),
+            title: item.name.clone(),
+            detail: series.clone(),
+            thumb: item.thumb.clone(),
+            overview: item.overview.clone(),
+            episode_number: item.episode_number,
+        }).collect();
+        if limit <= CONTINUE_LIMIT {
+            state.recent = Some(Recent { version, limit, cards: cards.clone() });
+        }
+        cards
     }
 
-    /// The next file that needs a probe.
-    fn next_probe(&self, attempts: &HashMap<String, (u8, Instant)>) -> Option<ProbeTask> {
-        let state = self.state.lock().ok()?;
-        for series in &state.series {
-            for entry in &series.entries {
-                for item in &entry.items {
-                    if let Some((count, last)) = attempts.get(&item.path)
-                        && (*count >= 4 || last.elapsed() < PROBE_RETRY)
-                    {
-                        continue;
-                    }
-                    let mtime = file_mtime(&item.path);
-                    let thumb_current = if item.thumb_online {
-                        item.thumb.as_deref().is_some_and(|thumb| Path::new(thumb).is_file())
-                    } else {
-                        match (&item.thumb, mtime) {
-                            (Some(thumb), Some(mtime)) => {
-                                Path::new(thumb).is_file() && item.thumb_mtime == Some(mtime)
-                            }
-                            _ => false,
-                        }
-                    };
-                    if !item.probed || !thumb_current {
-                        return Some(ProbeTask { path: item.path.clone(), mtime });
-                    }
+    /// Copy only the fields needed for file checks. Never hold the
+    /// library mutex while checking the video or its thumbnail on disk.
+    fn next_probe(
+        &self,
+        cursor: &mut ProbeCursor,
+        attempts: &HashMap<String, (u8, Instant)>,
+    ) -> Option<ProbeTask> {
+        loop {
+            let (path, probed, thumb, online, modified) = {
+                let state = self.state.lock().ok()?;
+                let item = cursor.next(&state)?;
+                if let Some((count, last)) = attempts.get(&item.path)
+                    && (*count >= 4 || last.elapsed() < PROBE_RETRY)
+                {
+                    continue;
                 }
+                (item.path.clone(), item.probed, item.thumb.clone(), item.thumb_online, item.thumb_mtime)
+            };
+            if probed && online && thumb.as_deref().is_some_and(|p| Path::new(p).is_file()) {
+                continue;
+            }
+            let mtime = file_mtime(&path);
+            let current = probed && !online && mtime.is_some() && modified == mtime
+                && thumb.as_deref().is_some_and(|p| Path::new(p).is_file());
+            if !current {
+                return Some(ProbeTask { path, mtime });
             }
         }
-        None
     }
 
     /// Applies a finished probe. `thumb` is the saved thumbnail path.
@@ -1174,49 +1280,37 @@ impl LibraryStore {
 
     /// Forces a pending progress write, called when playback changes hands.
     pub fn flush(&self) {
-        if self.pending_progress.load(Ordering::Acquire) {
+        // A writer may already have taken the pending snapshot. Wait for
+        // its rename before deciding whether a newer tick needs a write.
+        let Ok(writer) = self.saving.lock() else { return };
+        let pending = self.pending_progress.load(Ordering::Acquire);
+        drop(writer);
+        if pending {
             self.save();
         }
     }
 
     fn save(&self) {
+        // Only writers share the temporary file. Release the tree before
+        // touching the filesystem so readers never wait for disk I/O.
+        let Ok(_saving) = self.saving.lock() else { return };
         if let Ok(mut slot) = self.last_save.lock() {
             *slot = now_millis();
         }
         let Some(path) = &self.path else {
             return;
         };
-        let Ok(state) = self.state.lock() else {
-            return;
-        };
+        let Ok(state) = self.state.lock() else { return };
+        let Ok(text) = serde_json::to_vec_pretty(&*state) else { return };
+        self.pending_progress.store(false, Ordering::Release);
+        drop(state);
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let Ok(text) = serde_json::to_string_pretty(&*state) else {
-            return;
-        };
         let temp = path.with_extension("json.tmp");
-        if std::fs::write(&temp, text).is_ok() {
-            if std::fs::rename(&temp, path).is_ok() {
-                self.pending_progress.store(false, Ordering::Release);
-            }
+        if std::fs::write(&temp, text).and_then(|_| std::fs::rename(&temp, path)).is_err() {
+            self.pending_progress.store(true, Ordering::Release);
         }
-    }
-
-    /// Finds a registered series by name, for matching a new folder's
-    /// parent folder to the series it probably belongs to.
-    pub fn series_id_by_name(&self, name: &str) -> Option<String> {
-        let name = name.trim().to_lowercase();
-        if name.is_empty() {
-            return None;
-        }
-        self.state
-            .lock()
-            .ok()?
-            .series
-            .iter()
-            .find(|series| series.name.trim().to_lowercase() == name)
-            .map(|series| series.id.clone())
     }
 
     /// Where a new thumbnail for `path` is cached.
@@ -1238,6 +1332,7 @@ impl LibraryStore {
 /// trimmed names. Movie entries keep the exact files they were added with,
 /// so a single-file movie never grows into its neighbor's folder.
 /// Returns true when anything changed.
+#[cfg(test)]
 fn rescan(entry: &mut Entry) -> bool {
     if entry.kind == EntryKind::Movie {
         return false;
@@ -1249,17 +1344,14 @@ fn merge_scan(entry: &mut Entry, scanned: Vec<MediaItem>) -> bool {
     if scanned.is_empty() && entry.items.is_empty() {
         return false;
     }
-    let known: BTreeMap<String, MediaItem> =
-        entry.items.drain(..).map(|item| (item.path.clone(), item)).collect();
-    let scanned_paths: HashSet<&str> = scanned.iter().map(|item| item.path.as_str()).collect();
-    let membership_changed = scanned.len() != known.len()
-        || known.keys().any(|path| !scanned_paths.contains(path.as_str()));
+    let mut known: HashMap<_, _> = entry.items.drain(..)
+        .map(|item| (item.path.clone(), item)).collect();
+    let mut membership_changed = scanned.len() != known.len();
     let mut items = Vec::with_capacity(scanned.len());
     let mut changed = membership_changed;
     for item in scanned {
-        match known.get(&item.path) {
-            Some(existing) => {
-                let mut existing = existing.clone();
+        match known.remove(&item.path) {
+            Some(mut existing) => {
                 if !existing.probed && existing.name != item.name {
                     existing.name = item.name;
                     changed = true;
@@ -1267,6 +1359,7 @@ fn merge_scan(entry: &mut Entry, scanned: Vec<MediaItem>) -> bool {
                 items.push(existing);
             }
             None => {
+                membership_changed = true;
                 changed = true;
                 items.push(item);
             }
@@ -1333,11 +1426,12 @@ fn trim_common_prefix(names: &[String]) -> Vec<String> {
 
 /// The video files of a folder, in natural order, with shared prefixes
 /// trimmed from their names.
+#[cfg(test)]
 fn scan_folder(folder: &Path) -> Vec<MediaItem> {
     scan_folder_checked(folder).unwrap_or_default()
 }
 
-/// Like `scan_folder`, but reports when the folder itself cannot be read.
+/// Report unreadable folders so a failed scan cannot erase the saved entries.
 fn scan_folder_checked(folder: &Path) -> std::io::Result<Vec<MediaItem>> {
     let entries = std::fs::read_dir(folder)?;
     let mut files: Vec<String> = entries
@@ -1350,7 +1444,7 @@ fn scan_folder_checked(folder: &Path) -> std::io::Result<Vec<MediaItem>> {
         })
         .map(|path| path.to_string_lossy().into_owned())
         .collect();
-    files.sort_by(|a, b| crate::library::natural_cmp(&file_stem(a), &file_stem(b)));
+    files.sort_by_cached_key(|path| crate::library::natural_key(&file_stem(path)));
     let stems: Vec<String> = files.iter().map(|path| file_stem(path)).collect();
     let names = trim_common_prefix(&stems);
     Ok(files
@@ -1441,7 +1535,11 @@ fn next_season_name(series: &[Series], target: &SeriesTarget) -> String {
 }
 
 fn paths_equal(a: &str, b: &str) -> bool {
-    Path::new(a).to_string_lossy().to_lowercase() == Path::new(b).to_string_lossy().to_lowercase()
+    if cfg!(windows) {
+        a.to_lowercase() == b.to_lowercase()
+    } else {
+        Path::new(a) == Path::new(b)
+    }
 }
 
 fn file_stem(path: &str) -> String {
@@ -1490,28 +1588,30 @@ const PROBE_RETRY: Duration = Duration::from_secs(30);
 pub fn spawn_metadata_worker(shared: std::sync::Arc<crate::state::Shared>) {
     use ffmpeg_next as ffmpeg;
     std::thread::spawn(move || {
-        let _ = ffmpeg::init();
+        let _ = media_playback_engine::init_ffmpeg();
         // Failed files are retried on a cooldown a few times per session
         // before being left for the next launch, so a transiently busy or
         // slow file still gets its art without stalling the queue.
         shared.library.refresh_folders();
         let mut attempts = HashMap::new();
-        let mut idle: Option<(u64, Instant)> = None;
-        loop {
+        let mut cursor = ProbeCursor::default();
+        let mut pass_version = shared.library.version();
+        let mut delay = Duration::ZERO;
+        while shared.library.probe_wake.wait(Some(delay)) {
+            // Keep the per-file throttle even during a burst of edits.
             std::thread::sleep(Duration::from_millis(400));
-            // Check the in-memory version frequently, but don't stat every
-            // video and thumbnail on disk each tick once the queue is empty.
             let version = shared.library.version();
-            if let Some((seen, since)) = idle
-                && seen == version && since.elapsed() < PROBE_RETRY
-            {
-                continue;
-            }
-            let Some(task) = shared.library.next_probe(&attempts) else {
-                idle = Some((version, Instant::now()));
+            delay = Duration::ZERO;
+            let Some(task) = shared.library.next_probe(&mut cursor, &attempts) else {
+                // Folder edits can move an item before the cursor. Give it
+                // another pass before idling when the tree has changed.
+                cursor = ProbeCursor::default();
+                if pass_version == version {
+                    delay = PROBE_RETRY;
+                }
+                pass_version = version;
                 continue;
             };
-            idle = None;
             let attempt = attempts.entry(task.path.clone()).or_insert((0, Instant::now()));
             *attempt = (attempt.0 + 1, Instant::now());
             let mtime = task.mtime;
@@ -1714,13 +1814,135 @@ mod tests {
         path.to_string_lossy().into_owned()
     }
 
+    /// Repeated progress updates during playback, with the library open.
+    /// No disk writes or FFmpeg work in the timed region.
+    #[test]
+    #[ignore = "Run with --release and --nocapture"]
+    fn measure_library_progress() {
+        let store = LibraryStore::load(None);
+        let mut items = Vec::new();
+        let mut state = store.state.lock().unwrap();
+        for i in 0..20_000 {
+            let mut item: MediaItem = serde_json::from_str(r#"{"name":"Episode","path":""}"#).unwrap();
+            item.path = format!("videos/episode-{i}.mp4");
+            if i % 10 == 0 {
+                state.progress.insert(item.path.clone(), Progress {
+                    position: 20.0, duration: 600.0, updated: i, finished: false,
+                });
+            }
+            items.push(item);
+        }
+        let last = items.last().unwrap().path.clone();
+        state.series.push(Series {
+            id: "show".into(), name: "Show".into(), meta: TitleMetadata::default(),
+            entries: vec![Entry {
+                id: "entry".into(), kind: EntryKind::Season, folder: "videos".into(),
+                name: "Episodes".into(), items, meta: TitleMetadata::default(),
+            }],
+        });
+        drop(state);
+        let mut update = Vec::new();
+        let mut recent = Vec::new();
+        for i in 0..60 {
+            let start = Instant::now();
+            store.record_progress(&last, 100.0 + f64::from(i), 600.0);
+            let elapsed = start.elapsed();
+            let start = Instant::now();
+            let cards = store.continue_watching(CONTINUE_LIMIT);
+            if i >= 10 {
+                recent.push(start.elapsed().as_secs_f64() * 1000.0);
+                update.push(elapsed.as_secs_f64() * 1000.0);
+            }
+            assert_eq!(cards.len(), CONTINUE_LIMIT);
+            assert_eq!(cards[0].path, last);
+        }
+        for (name, mut times) in [("Progress", update), ("Continue watching", recent)] {
+            times.sort_by(f64::total_cmp);
+            eprintln!("20,000 items, {name} median {:.6} ms, p95 {:.6} ms", times[24], times[47]);
+        }
+    }
+
+    #[test]
+    fn progress_cache_tracks_membership_order_metadata_and_completion() {
+        let dir = temp_dir("progress-cache");
+        let store = LibraryStore::load(Some(&dir));
+        let first = touch(&dir, "Episode 1.mp4");
+        let second = touch(&dir, "Episode 2.mp4");
+        store.record_progress(&first, 40.0, 100.0);
+        assert!(store.continue_watching(2).is_empty());
+        store.add_folder(&SeriesTarget::New("Series".into()), EntryKind::Season, dir.to_str().unwrap()).unwrap();
+        store.record_progress(&first, 41.0, 100.0);
+        store.record_progress(&second, 42.0, 100.0);
+        // Force equal timestamps and check stable tie breaking at the limit.
+        for progress in store.state.lock().unwrap().progress.values_mut() {
+            progress.updated = 1;
+        }
+        assert_eq!(store.continue_watching(1)[0].path, first);
+        assert_eq!(store.continue_watching(2)[1].path, second);
+        assert!(store.continue_watching(0).is_empty());
+        store.record_progress(&second, 43.0, 100.0);
+        assert_eq!(store.continue_watching(1)[0].path, second);
+        let series = store.view().series.remove(0);
+        store.rename_series(&series.id, "Renamed");
+        assert_eq!(store.continue_watching(1)[0].detail, "Renamed");
+        store.record_progress(&second, 99.0, 100.0);
+        assert_eq!(store.continue_watching(2).len(), 1);
+        store.record_progress(&first, 1.0, 100.0);
+        assert!(store.continue_watching(2).is_empty());
+        store.record_progress(&first, 48.0, 100.0);
+        store.remove_entry(&series.id, &series.entries[0].id);
+        store.record_progress(&first, 49.0, 100.0);
+        assert_eq!(store.resume_seconds(&first), Some(48.0));
+        assert!(store.continue_watching(2).is_empty());
+        store.flush();
+        let saved = std::fs::read_to_string(dir.join("library.json")).unwrap();
+        assert!(!saved.contains("\"registration\"") && !saved.contains("\"recent\""));
+        assert_eq!(LibraryStore::load(Some(&dir)).resume_seconds(&first), Some(48.0));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn unavailable_drive_does_not_empty_the_library() {
+        let dir = temp_dir("missing-drive");
+        let store = LibraryStore::load(None);
+        let file = touch(&dir, "Episode 1.mp4");
+        store.add_folder(&SeriesTarget::New("Show".into()), EntryKind::Season, dir.to_str().unwrap()).unwrap();
+        store.record_progress(&file, 60.0, 500.0);
+        std::fs::remove_dir_all(dir).unwrap();
+        store.refresh_folders();
+        assert_eq!(store.continue_watching(1)[0].path, file);
+    }
+
+    #[test]
+    fn a_failed_write_can_be_retried_without_another_tick() {
+        let dir = temp_dir("retry-progress");
+        let file = touch(&dir, "Episode 1.mp4");
+        let store = LibraryStore::load(Some(&dir));
+        store.add_folder(&SeriesTarget::New("Show".into()), EntryKind::Season, dir.to_str().unwrap()).unwrap();
+        let blocked = dir.join("library.json.tmp");
+        std::fs::create_dir(&blocked).unwrap();
+        store.record_progress(&file, 45.0, 120.0);
+        store.flush();
+        assert!(store.pending_progress.load(Ordering::Acquire));
+        std::fs::remove_dir(blocked).unwrap();
+        store.flush();
+        assert_eq!(LibraryStore::load(Some(&dir)).resume_seconds(&file), Some(45.0));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn file_identity_respects_platform_case_rules() {
+        assert_eq!(paths_equal("Film.mkv", "film.mkv"), cfg!(windows));
+        assert!(paths_equal("Shows/Film.mkv", "Shows/Film.mkv"));
+    }
+
     #[test]
     fn the_series_name_infers_from_the_parent_folder() {
-        assert_eq!(infer_series_name(r"C:\TV\Frieren\Season 1"), "Frieren");
+        assert_eq!(infer_series_name("C:/TV/Frieren/Season 1"), "Frieren");
         // A generic bucket parent falls back to the folder's own name.
-        assert_eq!(infer_series_name(r"C:\Media\Shows & movies\Film 2023"), "Film 2023");
-        assert_eq!(infer_series_name(r"C:\Media\TV\Show"), "Show");
-        assert_eq!(infer_series_name(r"C:\Media\Movies\Heat"), "Heat");
+        assert_eq!(infer_series_name("C:/Media/Shows & movies/Film 2023"), "Film 2023");
+        assert_eq!(infer_series_name("C:/Media/TV/Show"), "Show");
+        assert_eq!(infer_series_name("C:/Media/Movies/Heat"), "Heat");
     }
 
     #[test]
@@ -1732,11 +1954,11 @@ mod tests {
         store.add_folder(&SeriesTarget::New("Show".into()), EntryKind::Season, dir.to_str().unwrap())
             .unwrap();
         let mut attempts = HashMap::from([(first.clone(), (1, Instant::now()))]);
-        assert_eq!(store.next_probe(&attempts).unwrap().path, second);
+        assert_eq!(store.next_probe(&mut ProbeCursor::default(), &attempts).unwrap().path, second);
         attempts.insert(second, (4, Instant::now() - PROBE_RETRY));
-        assert!(store.next_probe(&attempts).is_none());
+        assert!(store.next_probe(&mut ProbeCursor::default(), &attempts).is_none());
         attempts.insert(first.clone(), (1, Instant::now() - PROBE_RETRY));
-        assert_eq!(store.next_probe(&attempts).unwrap().path, first);
+        assert_eq!(store.next_probe(&mut ProbeCursor::default(), &attempts).unwrap().path, first);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

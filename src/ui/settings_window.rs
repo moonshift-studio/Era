@@ -45,6 +45,7 @@ impl MetadataPanel {
             SettingsRow::new("Fetch posters, ratings, cast and episode details").show(ui, |ui| {
                 if compact::switch(ui, &mut enabled).changed() {
                     shared.settings.update(|settings| settings.metadata.enabled = enabled);
+                    shared.library.online_wake.wake();
                     shared.bump_settings();
                 }
             });
@@ -70,6 +71,7 @@ impl MetadataPanel {
             if response.changed() {
                 let key = crate::sources::Secret::new(self.tmdb.trim());
                 shared.settings.update(|settings| settings.metadata.tmdb_api_key = key);
+                shared.library.online_wake.wake();
                 shared.bump_settings();
             }
             if custom_tmdb {
@@ -90,6 +92,7 @@ impl MetadataPanel {
             if response.changed() {
                 let key = crate::sources::Secret::new(self.omdb.trim());
                 shared.settings.update(|settings| settings.metadata.omdb_api_key = key);
+                shared.library.online_wake.wake();
                 shared.bump_settings();
             }
             ui.caption("OMDb API keys are stored encrypted on this device.");
@@ -408,7 +411,7 @@ fn playback_pane(ui: &mut Ui, shared: &Arc<Shared>) {
 }
 
 fn tracks_pane(ui: &mut Ui, shared: &Arc<Shared>) {
-    let tracks = player::track_list(shared);
+    let tracks = super::quick_menu::track_list(ui.ctx, shared);
     group(ui, "Audio", |ui| {
         if tracks.audio.is_empty() {
             ui.secondary("Open a video to see its audio tracks.");
@@ -586,13 +589,15 @@ fn appearance_pane(ui: &mut Ui, shared: &Arc<Shared>, icon: &mut AppIcon) {
         ui.caption("Tracks without embedded artwork show bars only.");
     });
     group(ui, "Window", |ui| {
-        let mut pinned = player::pinned(shared);
-        SettingsRow::new("Keep on top").show(ui, |ui| {
-            if compact::switch(ui, &mut pinned).changed() {
-                player::set_pinned(shared, pinned);
-            }
-        });
-        ui.separator();
+        if player::supports_pin() {
+            let mut pinned = player::pinned(shared);
+            SettingsRow::new("Keep on top").show(ui, |ui| {
+                if compact::switch(ui, &mut pinned).changed() {
+                    player::set_pinned(shared, pinned);
+                }
+            });
+            ui.separator();
+        }
         let mut dark = shared.settings.get().glass.dark;
         SettingsRow::new("Dark appearance").show(ui, |ui| {
             if compact::switch(ui, &mut dark).changed() {
@@ -637,6 +642,19 @@ fn appearance_pane(ui: &mut Ui, shared: &Arc<Shared>, icon: &mut AppIcon) {
     });
 }
 
+#[cfg(target_os = "linux")]
+fn updates_pane(ui: &mut Ui, _shared: &Arc<Shared>) {
+    group(ui, "Updates", |ui| {
+        ui.secondary(&format!("Current version: {}", env!("CARGO_PKG_VERSION")));
+        ui.label("Update moonshift-era-bin with your AUR helper or install the latest Arch package with pacman -U.");
+        if ui.button("Open releases").clicked() {
+            let _ = std::process::Command::new("xdg-open")
+                .arg("https://github.com/moonshift-studio/Era/releases/latest").spawn();
+        }
+    });
+}
+
+#[cfg(windows)]
 fn updates_pane(ui: &mut Ui, shared: &Arc<Shared>) {
     group(ui, "Updates", |ui| {
         ui.secondary(&format!("Current version: {}", crate::updates::CURRENT_VERSION));

@@ -90,7 +90,7 @@ pub struct PlaybackSession {
     pub event_uri: String,
     pub candidates: Vec<PlaybackCandidate>,
     pub candidate_index: usize,
-    pub queue: Vec<QueueItem>,
+    pub queue: Arc<[QueueItem]>,
     pub queue_index: Option<usize>,
     pub report: Option<ProgressTarget>,
     pub resume: Option<f64>,
@@ -158,6 +158,25 @@ pub fn current_title(shared: &Shared) -> Option<String> {
         .lock()
         .ok()
         .and_then(|session| session.as_ref().map(|session| session.title.clone()))
+}
+
+/// The quick menu only needs the episode queue, not a copy of every
+/// transport candidate and its headers.
+pub struct QueueView {
+    pub source: String,
+    pub items: Arc<[QueueItem]>,
+    pub current: Option<usize>,
+}
+
+pub fn jellyfin_queue(shared: &Shared) -> Option<QueueView> {
+    let session = shared.playback.lock().ok()?;
+    let session = session.as_ref()?;
+    let PlayOrigin::Jellyfin { source_id, .. } = &session.origin else { return None };
+    (!session.queue.is_empty()).then(|| QueueView {
+        source: source_id.clone(),
+        items: session.queue.clone(),
+        current: session.queue_index,
+    })
 }
 
 pub fn session_snapshot(shared: &Shared) -> Option<PlaybackSession> {
@@ -281,7 +300,7 @@ fn resolve(shared: &Shared, request: &PlayRequest) -> Result<Resolved, String> {
             // fall back to it before starting from zero.
             if plan.resume.is_none() {
                 plan.resume =
-                    snapshot_resume(shared.jellyfin.snapshot(source_id).as_ref(), item_id);
+                    snapshot_resume(shared.jellyfin.snapshot(source_id).as_deref(), item_id);
             }
             let auth = client.auth_headers();
             let candidates: Vec<PlaybackCandidate> = plan
@@ -445,7 +464,7 @@ pub fn open_request(
         event_uri: first_event,
         candidates: resolved.candidates,
         candidate_index: 0,
-        queue: resolved.queue,
+        queue: resolved.queue.into(),
         queue_index: resolved.queue_index,
         report: resolved.report,
         resume,
@@ -463,7 +482,12 @@ pub fn open_request(
         *slot = Some(session.clone());
     }
     let result = start_candidate(shared, &session, window, resume);
+    let id = shared.sequence.generation();
     drop(switch);
+    if result.is_ok() && switch_is_local && shared.current_source() == session.event_uri {
+        crate::library::Playlist::update(shared, &session.event_uri, id);
+        shared.wake();
+    }
     result
 }
 
@@ -531,13 +555,6 @@ fn start_candidate(
     }
     shared.set_error(None);
     shared.wake();
-    if matches!(session.origin, PlayOrigin::Local)
-        && let Ok(mut playlist) = shared.playlist.lock()
-        && matches_current(shared, &session.event_uri)
-    {
-        playlist.focus(&session.event_uri);
-    }
-    shared.wake();
     Ok(())
 }
 
@@ -602,6 +619,9 @@ fn load_candidate(
     shared.demux_eof.store(false, Ordering::Release);
     if let Ok(mut probed) = shared.probed_source.lock() {
         probed.clear();
+    }
+    if let Ok(mut subtitles) = shared.subtitles.lock() {
+        *subtitles = Default::default();
     }
     let kind = formats::classify(&session.event_uri, None);
     if let Ok(mut provisional) = shared.kind.lock() {
@@ -715,15 +735,19 @@ pub fn on_state_changed(shared: &Shared, playing: bool) {
     );
 }
 
-pub fn on_time_tick(shared: &Shared, position: f64, duration: f64, playing: bool) {
+pub fn on_time_tick(shared: &Shared, uri: &str, position: f64, duration: f64, playing: bool) {
     let job = {
         let Ok(mut slot) = shared.playback.lock() else { return };
         let Some(session) = slot.as_mut() else { return };
+        // A source switch may have completed after the time pump released
+        // the engine. Never attribute its tick to the newly loaded source.
+        if session.event_uri != uri {
+            return;
+        }
         match &session.origin {
             PlayOrigin::Local => {
-                let event = session.event_uri.clone();
                 drop(slot);
-                shared.library.record_progress(&event, position, duration);
+                shared.library.record_progress(uri, position, duration);
                 return;
             }
             PlayOrigin::Custom { .. } => return,
@@ -844,7 +868,7 @@ mod tests {
             event_uri: event_uri.to_string(),
             candidates,
             candidate_index: 0,
-            queue: Vec::new(),
+            queue: Arc::default(),
             queue_index: None,
             report: None,
             resume: None,
@@ -871,7 +895,7 @@ mod tests {
     #[test]
     fn request_titles_use_filenames_for_local_files() {
         assert_eq!(
-            PlayRequest::local(r"C:\Movies\Frieren - 01.mkv").title(),
+            PlayRequest::local("C:/Movies/Frieren - 01.mkv").title(),
             "Frieren - 01.mkv"
         );
         assert_eq!(
@@ -925,7 +949,7 @@ mod tests {
             QueueItem { item_id: "e1".to_string(), title: "S01E01 · Pilot".to_string() },
             QueueItem { item_id: "e2".to_string(), title: "S01E02 · Two".to_string() },
             QueueItem { item_id: "e3".to_string(), title: "S01E03 · Three".to_string() },
-        ];
+        ].into();
         test_session.queue_index = Some(1);
         *shared.playback.lock().unwrap() = Some(test_session);
 

@@ -173,8 +173,11 @@ pub fn spawn_online_metadata_worker(shared: Arc<crate::state::Shared>) {
     std::thread::spawn(move || {
         let Ok(agent) = build_agent() else { return };
         let mut attempts: HashMap<String, (u8, Instant)> = HashMap::new();
-        loop {
+        let mut delay = Some(Duration::ZERO);
+        while shared.library.online_wake.wait(delay) {
+            // Preserve provider rate limiting even when the library changes.
             std::thread::sleep(Duration::from_millis(700));
+            delay = None;
             let metadata = shared.settings.get().metadata;
             if !metadata.enabled {
                 continue;
@@ -194,7 +197,11 @@ pub fn spawn_online_metadata_worker(shared: Arc<crate::state::Shared>) {
             };
             let tasks = shared.library.metadata_tasks();
             let task = pick_task(tasks, !tmdb_key.is_empty(), !omdb_key.is_empty(), config, &attempts);
-            let Some(task) = task else { continue };
+            let Some(task) = task else {
+                delay = (!attempts.is_empty()).then_some(RETRY_AFTER);
+                continue;
+            };
+            delay = Some(Duration::ZERO);
             let key = attempt_key(&task, config);
             let (count, _) = attempts.get(&key).copied().unwrap_or((0, Instant::now()));
             attempts.insert(key.clone(), (count.saturating_add(1), Instant::now()));
@@ -1553,7 +1560,7 @@ mod tests {
         assert_eq!(clean_title_and_year("Show (2020)"), ("Show".into(), Some(2020)));
         assert_eq!(clean_title_and_year("Blade Runner 2049"), ("Blade Runner 2049".into(), None));
         assert_eq!(clean_title_and_year("2001 A Space Odyssey"), ("2001 A Space Odyssey".into(), None));
-        assert_eq!(clean_title_and_year(r"C:\Movies\Heat (1995)\Heat.1995.mkv"), ("Heat".into(), Some(1995)));
+        assert_eq!(clean_title_and_year("C:/Movies/Heat (1995)/Heat.1995.mkv"), ("Heat".into(), Some(1995)));
     }
 
     #[test]

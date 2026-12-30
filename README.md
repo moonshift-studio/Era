@@ -1,6 +1,6 @@
 # Era
 
-A liquid-glass media player for Windows, built as a native Rust app on
+A liquid-glass media player for Windows and Arch Linux, built as a native Rust app on
 [rust-glass](https://github.com/MasterKPG/rust-glass) — no webview, no Tauri.
 
 Era plays video into a GPU texture that the glass UI bends and blurs around:
@@ -9,6 +9,14 @@ previews are all real glass elements rendering over the picture, in a single
 window. The experience is tuned around local media: folder playlists,
 remembered audio and subtitle choices, styled subtitles, frame-accurate
 seeking, and live-tunable glass appearance.
+
+## Arch Linux
+
+Install the x86_64 `.pkg.tar.zst` from GitHub Releases with `sudo pacman -U`,
+or use `yay -S moonshift-era-bin` once the AUR listing is live. Launch
+**Era** from your desktop or run `moonshift-era`. See the
+[Arch guide](packaging/arch/README.md) for dependencies, builds, Wayland
+behavior and automatic AUR updates.
 
 ## Features
 
@@ -19,8 +27,8 @@ seeking, and live-tunable glass appearance.
   thumbnails, volume and mute, track and settings menus, and fullscreen, all
   on one adaptive glass pill.
 - **Custom window chrome** — a draggable title bar with open, minimize,
-  maximize/restore, and close; aspect-ratio-locked resize drags; and
-  automatic window fitting when a video loads.
+  maximize/restore and close. Era fits the window when a video loads.
+  On Windows, resize drags also preserve the video’s aspect ratio.
 - **Folder playlists** — opening a video builds a playlist from its folder.
   Autoplay advances when another file is available. Play or Space replays
   a finished file. Loop repeats the current video, audio or sequence until
@@ -98,7 +106,7 @@ restore the files, choose another config or clear the selection.
 
 ## Keep on top
 
-Use the pin beside Minimize or the switch under **Settings → Appearance** to keep this window on top until you unpin or quit.
+On Windows and X11, use the pin beside Minimize or the switch under **Settings → Appearance** to keep this window on top until you unpin or quit.
 
 ## Appearance
 
@@ -127,15 +135,24 @@ each association in Windows. Era registers the current executable for
 those formats under your account. Install or move it to its permanent
 location first.
 
+On Linux, select **Set as default** to apply the selected MIME types.
+
 ## Building
+
+For Arch Linux use the [Linux build wrapper](packaging/arch/README.md#build-locally).
+
+### Windows
 
 You need Rust 1.90+ (the project pins a recent stable toolchain), a GPU with
 Vulkan or DirectX 12, FFmpeg development libraries for the `ffmpeg-next`
 crate, and LLVM for bindgen. Check out [Photon](https://github.com/moonshift-studio/Photon)
-as a sibling folder named `Video Rendering Pipeline`. The player needs a version
-with `prime_video` and `RgbaConverter::recycle_buffer`. From the Era directory in PowerShell run
+as a sibling folder named `Video Rendering Pipeline`. Windows and Arch use
+the same revision with [shared decoded frames](https://github.com/moonshift-studio/Photon/pull/6).
+From the Era directory in PowerShell run
 
-```
+```powershell
+git -C "../Video Rendering Pipeline" fetch origin 3342c4adc2571ab19000678e364a58fc5952452c
+git -C "../Video Rendering Pipeline" checkout --detach FETCH_HEAD
 ./scripts/build-player.ps1
 ```
 
@@ -151,12 +168,25 @@ and delegates to `build-player.ps1` when that script is present. The
 release tries hardware Vulkan before normal adapter selection and respects
 `WGPU_BACKEND`. Font discovery and the first font matches run during
 graphics setup. Eligible local videos show a paused first picture during
-graphics initialization. Playback and audio start once the player is ready.
+graphics initialization. The optimized Windows and Arch builds hold the
+playback clock through the first visible redraw. If the audio driver
+fails to open or stalls at startup, Era warns once and continues silently.
+Check the audio output and restart Era to retry.
 
 The optimized renderer reuses matching video textures and returns pixel
-buffers to Photon after upload. For images of at least 131,072 pixels, the
-GPU builds the full mip chain with the same RGBA8 rounding as the CPU
-filter. Plain Cargo builds use the upstream renderer.
+buffers to Photon after upload. Streamed frames build only the mip levels
+needed for the current scale, including after resizing while paused. A
+native-size fullscreen picture without overlays goes straight to the
+output without a second filtering or dithering pass. Plain Windows Cargo
+builds use the upstream renderer. Run `./scripts/build-player.ps1 -Test`
+to test the installer’s renderer and frame handoff without signing.
+
+Both Windows and Arch use the same playback command queue, cached
+library views, background artwork decoding and keyboard navigation for
+long lists. Changes to settings take effect immediately and are saved in
+batches. Closing the player flushes pending edits. Photon sends subtitles
+at cue boundaries and starts the output stream when it receives audio.
+Windows can start in silent mode when no default audio device exists.
 
 The binary lands at `target/release/era.exe`. Run `cargo test` for the unit
 tests (format classification, playlist naming, and the aspect-lock math).
@@ -196,8 +226,10 @@ pushes both atomically, which triggers the GitHub release workflow:
 powershell -File scripts\release.ps1 patch
 ```
 
-The workflow builds FFmpeg through vcpkg, builds Era with cargo, and packages
-the deploy installer. To build the installer locally without releasing:
+The workflow builds FFmpeg through vcpkg, packages the Windows installer,
+and publishes the tested Arch package and checksum on the same release.
+[Configure AUR publishing](packaging/arch/README.md#enable-automatic-aur-updates)
+once to update the listing with each release. To build the installer locally without releasing:
 
 ```
 powershell -File packaging\build-installer.ps1 -Sign -Manifest
@@ -209,7 +241,8 @@ code-signing certificate and the updater minisign key under `packaging\keys`.
 
 ## Updates
 
-Era checks `latest.json` from the GitHub releases at startup and from
+Arch users update through their package manager. On Windows, Era checks
+`latest.json` from GitHub Releases at startup and from
 Settings → Updates. Installing happens in the app: Era downloads the signed
 setup exe, verifies its minisign signature against the embedded updater key,
 and hands control to the deploy installer, which swaps the files and relaunches.

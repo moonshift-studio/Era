@@ -6,8 +6,11 @@
 //! bend and blur the actual picture behind them.
 
 use crate::state::{Shared, VideoFrame};
+#[cfg(target_os = "linux")]
+pub use crate::window_frame::window_frame_fit;
 use media_playback_engine::renderer::convert::{ChannelOrder, RgbaConfig, RgbaConverter};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::Arc;
+#[cfg(windows)]
 use windows::Win32::{
     Foundation::{HWND, RECT},
     UI::WindowsAndMessaging::{GetClientRect, GetWindowRect, IsZoomed, SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER},
@@ -16,32 +19,6 @@ use windows::Win32::{
 /// Never upload more than this many pixels per row; 4K frames are downscaled
 /// before they reach the texture, which the GPU scales back up when drawn.
 const MAX_UPLOAD_WIDTH: u32 = 1920;
-
-/// Wakes the conversion thread when the engine produces a frame.
-#[derive(Default)]
-pub struct FrameWake {
-    pending: Mutex<bool>,
-    ready: Condvar,
-}
-
-impl FrameWake {
-    pub fn wake(&self) {
-        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
-        *pending = true;
-        self.ready.notify_one();
-    }
-
-    fn wait(&self) {
-        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
-        while !*pending {
-            pending = self
-                .ready
-                .wait(pending)
-                .unwrap_or_else(PoisonError::into_inner);
-        }
-        *pending = false;
-    }
-}
 
 /// Starts the conversion thread.
 pub fn spawn_convert_thread(shared: Arc<Shared>) {
@@ -55,8 +32,7 @@ fn run(shared: &Shared) {
     let mut last_display = None;
     let mut cleared_for_audio = false;
 
-    loop {
-        shared.frame_wake.wait();
+    while shared.frame_wake.wait(None) {
         // Let Photon replace the pending frame while the library covers it.
         if shared.library_open.load(std::sync::atomic::Ordering::Acquire) {
             continue;
@@ -98,7 +74,7 @@ fn run(shared: &Shared) {
             .ok();
         }
         let Some(converter) = converter.as_mut() else { continue };
-        #[cfg(era_stream_uploads)]
+        #[cfg(any(target_os = "linux", era_stream_uploads))]
         if let Some(pixels) = shared.video.take_pixels() {
             converter.recycle_buffer(pixels);
         }
@@ -110,7 +86,7 @@ fn run(shared: &Shared) {
             }
         };
         if generation != shared.sequence.generation() || shared.sequence.active() {
-            #[cfg(era_stream_uploads)]
+            #[cfg(any(target_os = "linux", era_stream_uploads))]
             converter.recycle_buffer(rgba);
             continue;
         }
@@ -133,6 +109,7 @@ fn run(shared: &Shared) {
 
 /// Resizes the window so its video area matches the video's aspect ratio and
 /// locks later drags to it.
+#[cfg(windows)]
 pub fn window_frame_fit(shared: &Shared, width: f64, height: f64) {
     if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
         return;

@@ -5,11 +5,22 @@
 //! subtitles and publishes events; this module copies the interesting bits
 //! into shared state and wakes the UI.
 
+pub mod transport;
+
 use crate::sequence::Command;
 use crate::formats::{self, MediaKind};
 use crate::library::{Profile, TrackSig};
-use crate::state::{Cue, CueBitmap, PlayerTime, Shared, ToastIcon};
-use crate::{updates, video};
+use crate::state::{PlayerTime, Shared, ToastIcon};
+#[cfg(test)]
+use crate::video;
+#[cfg(windows)]
+use crate::updates;
+#[cfg(target_os = "linux")]
+pub use crate::window_frame::{
+    drag_window, focus_window, is_window_active, is_zoomed, maximize_window, minimize_window,
+    pinned, set_pinned, supports_pin,
+};
+
 use media_playback_engine::{
     audio::CpalAudioOutputConfig,
     core::{MediaTime, StreamKind},
@@ -20,8 +31,11 @@ use media_playback_engine::{
 };
 use std::path::Path;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+#[cfg(windows)]
+use std::sync::Mutex;
 use std::time::Duration;
+#[cfg(windows)]
 use windows::Win32::{
     Foundation::{HWND, RECT},
     UI::WindowsAndMessaging::{
@@ -31,18 +45,23 @@ use windows::Win32::{
     },
 };
 
+#[cfg(windows)]
+pub fn supports_pin() -> bool {
+    true
+}
+
 /// The engine plus the frame slot the conversion thread reads.
 pub struct EngineWiring {
     pub runtime: EngineRuntime,
     pub monitor: media_playback_engine::audio::OutputMonitor,
     pub slot: LatestFrameSlot,
-    pub frame_wake: Arc<video::FrameWake>,
+    pub frame_wake: Arc<crate::state::WorkerSignal>,
 }
 
 /// Builds the media engine. Audio output is best-effort: without a working
 /// endpoint the player falls back to silent playback.
 pub fn build_engine() -> EngineWiring {
-    let frame_wake = Arc::new(video::FrameWake::default());
+    let frame_wake = Arc::new(crate::state::WorkerSignal::default());
     let slot = LatestFrameSlot::new();
     let wake_signal = frame_wake.clone();
     let renderer = Box::new(LatestFrameRenderer::with_slot(slot.clone(), move || {
@@ -76,7 +95,9 @@ pub fn build_engine() -> EngineWiring {
 /// Overlap the engine's orderly shutdown with the window and GPU teardown.
 /// Both the caption button and Alt+F4 can initiate this, but only once.
 pub fn begin_shutdown(shared: &Arc<Shared>) {
+    #[cfg(windows)]
     let hwnd = shared.hwnd();
+    #[cfg(windows)]
     if hwnd != 0 {
         use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
         unsafe {
@@ -107,8 +128,15 @@ pub fn finish_shutdown(shared: &Shared) {
 
 /// Stops the engine when the window closes.
 pub fn shutdown(shared: &Shared) {
+    shared.transport.close();
+    shared.frame_wake.close();
+    shared.time_wake.close();
+    shared.preview.close();
+    shared.library.probe_wake.close();
+    shared.library.online_wake.close();
     crate::playback::on_shutdown(shared);
     shared.sequence.stop();
+    shared.settings.flush();
     shared.library.flush();
     if let Ok(mut runtime) = shared.runtime.lock() {
         if let Err(error) = runtime.shutdown() {
@@ -120,10 +148,10 @@ pub fn shutdown(shared: &Shared) {
 /// Start after the event subscription and initial open have been dispatched.
 pub fn spawn_background_pumps(shared: Arc<Shared>) {
     spawn_time_pump(shared.clone());
-    spawn_subtitle_pump(shared.clone());
     spawn_preview_worker(shared.clone());
     crate::media_library::spawn_metadata_worker(shared.clone());
     crate::metadata::spawn_online_metadata_worker(shared.clone());
+    #[cfg(windows)]
     updates::spawn_startup_check(shared);
 }
 
@@ -183,31 +211,19 @@ pub fn advance_playlist(shared: Arc<Shared>, delta: i64) {
     });
 }
 
-pub fn play_playlist_item(shared: &Arc<Shared>, index: usize) -> Result<(), String> {
-    let target = shared
-        .playlist
-        .lock()
-        .map_err(|_| "The playlist is unavailable.".to_string())?
-        .at(index);
-    match target {
-        Some(path) => open_source(shared, &path),
-        None => Err("That playlist entry no longer exists.".to_string()),
-    }
-}
-
 // ----- transport -----
 
+#[cfg(test)]
 pub fn toggle_playback(shared: &Shared) -> Result<(), String> {
-    if shared.sequence.send(Command::Toggle) { return Ok(()); }
-    let runtime = shared
-        .runtime
-        .lock()
-        .map_err(|_| "Media engine state is unavailable.".to_string())?;
+    toggle(shared, &shared.runtime.lock().unwrap())
+}
+
+fn toggle(shared: &Shared, runtime: &EngineRuntime) -> Result<(), String> {
     let paused_at_end = runtime.playback_state() == PlaybackState::Paused
         && runtime.media_info().and_then(|info| info.duration_micros)
             .is_some_and(|end| end > 0 && runtime.position().as_micros() >= end);
     if paused_at_end || shared.finished.load(Ordering::Acquire) {
-        rewind(shared, &runtime)
+        rewind(shared, runtime)
     } else if runtime.playback_state() == PlaybackState::Playing {
         runtime.pause().map_err(|error| format!("Could not pause playback: {error}"))
     } else {
@@ -222,16 +238,16 @@ fn rewind(shared: &Shared, runtime: &EngineRuntime) -> Result<(), String> {
     Ok(())
 }
 
-pub fn seek_media(shared: &Shared, seconds: f64) -> Result<(), String> {
-    if shared.sequence.send(Command::Seek(seconds)) { return Ok(()); }
+#[cfg(test)]
+fn seek_media(shared: &Shared, seconds: f64) -> Result<(), String> {
+    seek(shared, &shared.runtime.lock().unwrap(), seconds)
+}
+
+fn seek(shared: &Shared, runtime: &EngineRuntime, seconds: f64) -> Result<(), String> {
     let micros = (seconds * 1_000_000.0).round() as i64;
     if micros < 0 {
         return Err("Seek position cannot be negative.".to_string());
     }
-    let runtime = shared
-        .runtime
-        .lock()
-        .map_err(|_| "Media engine state is unavailable.".to_string())?;
     shared.finished.store(false, Ordering::Release);
     runtime
         .seek(
@@ -243,13 +259,7 @@ pub fn seek_media(shared: &Shared, seconds: f64) -> Result<(), String> {
 
 /// Seeks relative to the current position. `frames` steps by whole video
 /// frames (pausing first); otherwise `delta_micros` is used.
-pub fn seek_relative(shared: &Shared, delta_micros: i64, frames: Option<i64>) -> Result<(), String> {
-    let command = frames.map_or(Command::Relative(delta_micros as f64 / 1_000_000.0), Command::Step);
-    if shared.sequence.send(command) { return Ok(()); }
-    let runtime = shared
-        .runtime
-        .lock()
-        .map_err(|_| "Media engine state is unavailable.".to_string())?;
+fn seek_relative(shared: &Shared, runtime: &EngineRuntime, delta_micros: i64, frames: Option<i64>) -> Result<(), String> {
     let Some(info) = runtime.media_info() else {
         return Ok(());
     };
@@ -269,7 +279,7 @@ pub fn seek_relative(shared: &Shared, delta_micros: i64, frames: Option<i64>) ->
         }
     }
     shared.finished.store(false, Ordering::Release);
-    let mut target = runtime.position().as_micros() + delta;
+    let mut target = runtime.position().as_micros().saturating_add(delta);
     if let Some(duration) = info.duration_micros {
         target = target.min(duration);
     }
@@ -278,44 +288,16 @@ pub fn seek_relative(shared: &Shared, delta_micros: i64, frames: Option<i64>) ->
         .map_err(|error| format!("Could not seek: {error}"))
 }
 
-pub fn set_muted(shared: &Shared, muted: bool) -> Result<(), String> {
-    shared
-        .runtime
-        .lock()
-        .map_err(|_| "Media engine state is unavailable.".to_string())?
-        .set_muted(muted)
-        .map_err(|error| format!("Could not change mute state: {error}"))
-}
-
-pub fn set_volume(shared: &Shared, volume: f32, persist: bool) -> Result<(), String> {
-    if !volume.is_finite() || !(0.0..=1.0).contains(&volume) {
-        return Err("Volume must be between 0 and 1.".to_string());
-    }
-    if persist {
-        shared.settings.update(|settings| settings.volume = volume);
-        shared.bump_settings();
-    }
-    shared
-        .runtime
-        .lock()
-        .map_err(|_| "Media engine state is unavailable.".to_string())?
-        .set_volume(volume)
-        .map_err(|error| format!("Could not change volume: {error}"))
-}
-
-pub fn set_playback_speed(shared: &Shared, rate: f32) -> Result<(), String> {
+pub fn set_playback_speed(shared: &Arc<Shared>, rate: f32) -> Result<(), String> {
     if !rate.is_finite() || !(0.25..=4.0).contains(&rate) {
         return Err("Speed must be between 0.25x and 4x.".to_string());
     }
     let changed = (shared.settings.get().playback_speed - rate).abs() > 0.001;
     shared.settings.update(|settings| settings.playback_speed = rate);
     shared.bump_settings();
-    shared
-        .runtime
-        .lock()
-        .map_err(|_| "Media engine state is unavailable.".to_string())?
-        .set_playback_rate(rate)
-        .map_err(|error| format!("Could not change playback speed: {error}"))?;
+    if !transport::submit(shared, transport::Action::Speed(rate)) {
+        return Err("Could not schedule speed change.".into());
+    }
     if changed {
         shared.notify("Playback speed", Some(format!("{rate}×")));
     }
@@ -331,6 +313,7 @@ pub struct TrackEntry {
     pub selected: bool,
 }
 
+#[derive(Default)]
 pub struct TrackList {
     pub audio: Vec<TrackEntry>,
     pub subtitles: Vec<TrackEntry>,
@@ -338,18 +321,17 @@ pub struct TrackList {
 
 /// The audio and subtitle tracks of the current source, with the active ones
 /// marked.
-pub fn track_list(shared: &Shared) -> TrackList {
+pub fn track_list(shared: &Shared) -> Option<TrackList> {
     let kind = shared.current_kind();
     let subtitles_enabled =
         shared.subtitles_enabled.load(Ordering::Acquire) && kind == MediaKind::Video;
-    let mut list = TrackList { audio: Vec::new(), subtitles: Vec::new() };
-    let Ok(runtime) = shared.runtime.lock() else {
-        return list;
-    };
+    let runtime = shared.runtime.try_lock().ok()?;
+    let mut list = TrackList::default();
     let Some(info) = runtime.media_info() else {
-        return list;
+        return Some(list);
     };
     let selection = runtime.stream_selection().unwrap_or_default();
+    drop(runtime);
     let active_audio = selection
         .audio
         .or_else(|| info.audio.as_ref().map(|audio| audio.stream_index));
@@ -376,7 +358,7 @@ pub fn track_list(shared: &Shared) -> TrackList {
             StreamKind::Subtitle | StreamKind::Video => {}
         }
     }
-    list
+    Some(list)
 }
 
 type Tracks = Vec<(usize, TrackSig)>;
@@ -566,6 +548,7 @@ pub fn set_dynamic_fullscreen(shared: &Shared, enabled: bool) {
 // ----- fullscreen -----
 
 /// Saved window placement to restore after OS fullscreen.
+#[cfg(windows)]
 static SAVED_PLACEMENT: Mutex<Option<RECT>> = Mutex::new(None);
 
 pub fn toggle_fullscreen(shared: &Shared) -> Result<(), String> {
@@ -580,9 +563,19 @@ pub fn toggle_fullscreen(shared: &Shared) -> Result<(), String> {
         shared.wake();
         return Ok(());
     }
+    #[cfg(target_os = "linux")]
+    crate::window_frame::set_fullscreen(entering);
+    #[cfg(windows)]
+    set_windows_fullscreen(shared, entering);
+    shared.wake();
+    Ok(())
+}
+
+#[cfg(windows)]
+fn set_windows_fullscreen(shared: &Shared, entering: bool) {
     let hwnd = shared.hwnd();
     if hwnd == 0 {
-        return Ok(());
+        return;
     }
     let hwnd = HWND(hwnd as *mut _);
     unsafe {
@@ -639,8 +632,6 @@ pub fn toggle_fullscreen(shared: &Shared) -> Result<(), String> {
             shared.fullscreen_active.store(false, Ordering::Release);
         }
     }
-    shared.wake();
-    Ok(())
 }
 
 pub fn exit_fullscreen(shared: &Shared) {
@@ -653,10 +644,12 @@ pub fn exit_fullscreen(shared: &Shared) {
 
 /// The corner preference last applied, as a `DWM_WINDOW_CORNER_PREFERENCE`
 /// raw value, or -1 before the first frame.
+#[cfg(windows)]
 static CORNER_PREF: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 
 /// Applies the Windows 11 window look: rounded corners, and a dark system
 /// menu when the app is dark. Called once, when the window is created.
+#[cfg(windows)]
 pub fn apply_win11_chrome(shared: &Shared) {
     use windows::Win32::Graphics::Dwm::{
         DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -692,8 +685,10 @@ pub fn apply_win11_chrome(shared: &Shared) {
 /// Last time the corner preference was written, as unix millis; the
 /// preference is re-applied periodically in case DWM drops it (the rounding
 /// has been observed to lapse until the window moves).
+#[cfg(windows)]
 static LAST_CORNER_APPLY: Mutex<u128> = Mutex::new(0);
 
+#[cfg(windows)]
 pub fn sync_window_chrome(shared: &Shared) {
     use windows::Win32::Graphics::Dwm::{
         DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND,
@@ -735,6 +730,7 @@ pub fn sync_window_chrome(shared: &Shared) {
 
 /// True while the player window is the foreground window, for the active and
 /// inactive looks of the title bar.
+#[cfg(windows)]
 pub fn is_window_active(shared: &Shared) -> bool {
     use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
     let hwnd = shared.hwnd();
@@ -742,12 +738,14 @@ pub fn is_window_active(shared: &Shared) -> bool {
 }
 
 /// Read the actual window style so external changes are reflected in the pin.
+#[cfg(windows)]
 pub fn pinned(shared: &Shared) -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{GWL_EXSTYLE, WS_EX_TOPMOST};
     let hwnd = shared.hwnd();
     hwnd != 0 && unsafe { GetWindowLongPtrW(HWND(hwnd as *mut _), GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0 }
 }
 
+#[cfg(windows)]
 pub fn set_pinned(shared: &Shared, on: bool) {
     use windows::Win32::UI::WindowsAndMessaging::{
         HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
@@ -761,6 +759,7 @@ pub fn set_pinned(shared: &Shared, on: bool) {
     shared.wake();
 }
 
+#[cfg(windows)]
 pub fn minimize_window(shared: &Shared) {
     let hwnd = shared.hwnd();
     if hwnd != 0 {
@@ -770,6 +769,7 @@ pub fn minimize_window(shared: &Shared) {
     }
 }
 
+#[cfg(windows)]
 pub fn maximize_window(shared: &Shared) {
     let hwnd = shared.hwnd();
     if hwnd == 0 {
@@ -782,6 +782,7 @@ pub fn maximize_window(shared: &Shared) {
     }
 }
 
+#[cfg(windows)]
 pub fn is_zoomed(shared: &Shared) -> bool {
     let hwnd = shared.hwnd();
     hwnd != 0
@@ -790,6 +791,7 @@ pub fn is_zoomed(shared: &Shared) -> bool {
 }
 
 /// Brings the player window to the front when a second launch asks for it.
+#[cfg(windows)]
 pub fn focus_window(shared: &Shared) {
     use windows::Win32::UI::WindowsAndMessaging::{SetForegroundWindow, ShowWindow, SW_SHOW};
     let hwnd = shared.hwnd();
@@ -804,6 +806,7 @@ pub fn focus_window(shared: &Shared) {
 }
 
 /// Hands the drag to the OS title-bar move loop.
+#[cfg(windows)]
 pub fn drag_window(shared: &Shared) {
     use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -894,7 +897,7 @@ pub fn media_file_dialog(title: &str) -> rfd::FileDialog {
 /// own thread so the UI keeps drawing.
 pub fn pick_media(shared: Arc<Shared>) {
     std::thread::spawn(move || {
-        if let Some(path) = media_file_dialog("Open media").pick_file() {
+        if let Some(path) = crate::dialogs::pick_file(media_file_dialog("Open media")) {
             let _ = open_source(&shared, &path.to_string_lossy());
         }
     });
@@ -934,6 +937,10 @@ fn on_source_probed(shared: &Shared, info: &MediaInfo) {
         // A newer load is already in flight; this probe is stale.
         return;
     }
+    if let Ok(mut subtitles) = shared.subtitles.lock() {
+        (subtitles.video_width, subtitles.video_height) = info.video.as_ref()
+            .map_or((0, 0), |video| (video.width, video.height));
+    }
     let kind = formats::classify(&info.source_uri, Some(info));
     if let Ok(mut last) = shared.last_probed_kind.lock() {
         *last = kind;
@@ -959,6 +966,7 @@ fn on_source_probed(shared: &Shared, info: &MediaInfo) {
     }
     publish_kind(shared, kind);
     drop(current);
+    shared.time_wake.wake();
     if first_probe {
         // Decode from the original packets as soon as the probe confirms a
         // simple video. Resumes, offset streams and track choices still seek.
@@ -1004,8 +1012,12 @@ pub fn spawn_media_event_pump(shared: Arc<Shared>) {
         }
     };
 
+    // The runtime also owns a sender. Holding it through this receive
+    // loop would keep a closed player and its device resources alive.
+    let weak = Arc::downgrade(&shared);
     std::thread::spawn(move || {
         while let Ok(event) = events.recv() {
+            let Some(shared) = weak.upgrade() else { return };
             if shared.sequence.active() { continue; }
             match event {
                 PlaybackEvent::LoadFailed { source, message } => {
@@ -1037,6 +1049,10 @@ pub fn spawn_media_event_pump(shared: Arc<Shared>) {
                     shared.set_error(Some(format!("Media {worker} failed: {message}")));
                 }
                 PlaybackEvent::SourceInfo(info) => on_source_probed(&shared, &info),
+                // Keep the current cue even when hidden. Turning subtitles
+                // back on in the middle of a cue must be immediate.
+                PlaybackEvent::SubtitleCue(cue) => set_cue(&shared, Some(Arc::new(cue))),
+                PlaybackEvent::SubtitleCleared => set_cue(&shared, None),
                 PlaybackEvent::StateChanged { to, .. } => {
                     if to == PlaybackState::Seeking || to == PlaybackState::Loading {
                         shared.demux_eof.store(false, Ordering::Release);
@@ -1070,19 +1086,34 @@ pub fn spawn_media_event_pump(shared: Arc<Shared>) {
     });
 }
 
+fn set_cue(shared: &Shared, cue: Option<Arc<media_playback_engine::events::SubtitleCue>>) {
+    if let Ok(mut subtitles) = shared.subtitles.lock() {
+        subtitles.active = cue;
+    }
+    if shared.subtitles_enabled.load(Ordering::Acquire) {
+        shared.wake();
+    }
+}
+
 fn spawn_time_pump(shared: Arc<Shared>) {
     std::thread::spawn(move || {
         let mut last_position = -1.0_f64;
         let mut still_ticks = 0;
         let mut delay = Duration::from_millis(250);
         let mut buffering_ticks = 0;
+        let mut warned_about_output = false;
         loop {
-            std::thread::sleep(delay);
+            let idle = shared.sequence.active()
+                || shared.source.lock().is_ok_and(|source| source.is_empty());
+            if !shared.time_wake.wait((!idle).then_some(delay)) {
+                return;
+            }
             delay = Duration::from_millis(250);
             if shared.sequence.active() { continue; }
             let mut advance_from = None;
             let mut finished = false;
             let mut finished_position = 0.0;
+            let mut progress = None;
             let time_changed = {
                 // A seek holds the lock while it flushes; skip that tick.
                 let Ok(runtime) = shared.runtime.try_lock() else {
@@ -1093,18 +1124,28 @@ fn spawn_time_pump(shared: Arc<Shared>) {
                 // source's timeline. Remote event URIs are sanitized.
                 let current = crate::playback::current_event_uri(&shared);
                 let probe = runtime.media_info().filter(|info| info.source_uri == current);
+                // Photon can detect a stalled device only after the first
+                // samples arrive. Warn once and leave silent files alone.
+                if !warned_about_output
+                    && probe.as_ref().is_some_and(|info| info.audio.is_some())
+                    && shared.monitor.try_lock().is_ok_and(|monitor| monitor.sample_rate() == 0)
+                {
+                    warned_about_output = true;
+                    shared.toast(
+                        ToastIcon::Warning,
+                        "Audio output unavailable",
+                        Some("Check your sound device and restart Era to try again.".into()),
+                    );
+                }
                 let time = probe.as_ref().map(|info| PlayerTime {
                     position: runtime.position().as_micros() as f64 / 1_000_000.0,
                     duration: info.duration_micros.unwrap_or(0) as f64 / 1_000_000.0,
                 });
-                // Local library progress, or throttled Jellyfin progress.
-                if let Some(time) = time.as_ref() {
-                    crate::playback::on_time_tick(
-                        &shared,
-                        time.position,
-                        time.duration,
-                        runtime.playback_state() == PlaybackState::Playing,
-                    );
+                // Persisting progress can involve a network-mounted home
+                // directory. Carry the source with the time and release the
+                // engine before doing any reporting or filesystem work.
+                if let Some(time) = time {
+                    progress = Some((current.clone(), time, runtime.playback_state() == PlaybackState::Playing));
                 }
                 // After demuxer EOF, a clock that stops advancing means
                 // playback has drained to the end.
@@ -1156,6 +1197,9 @@ fn spawn_time_pump(shared: Arc<Shared>) {
                     false
                 }
             };
+            if let Some((uri, time, playing)) = progress {
+                crate::playback::on_time_tick(&shared, &uri, time.position, time.duration, playing);
+            }
             if shared.buffering.load(Ordering::Acquire) && !finished {
                 buffering_ticks += 1;
                 // 11 seconds of a stalled remote stream: move to the next
@@ -1199,56 +1243,6 @@ fn spawn_time_pump(shared: Arc<Shared>) {
         }
     });
 }
-/// Mirrors the engine's active subtitle cue into shared state on change.
-fn spawn_subtitle_pump(shared: Arc<Shared>) {
-    std::thread::spawn(move || {
-        let mut last_key: Option<(i64, i64, String)> = None;
-        loop {
-            std::thread::sleep(Duration::from_millis(80));
-            if shared.sequence.active() { continue; }
-            let payload = {
-                let Ok(runtime) = shared.runtime.try_lock() else {
-                    continue;
-                };
-                let cue = if shared.subtitles_enabled.load(Ordering::Acquire)
-                    && shared.current_kind() == MediaKind::Video
-                {
-                    runtime.active_subtitle()
-                } else {
-                    None
-                };
-                let key = cue
-                    .as_ref()
-                    .map(|cue| (cue.start_micros, cue.end_micros, cue.text.clone()));
-                if key == last_key {
-                    continue;
-                }
-                last_key = key;
-                let (video_width, video_height) = runtime
-                    .media_info()
-                    .and_then(|info| info.video.map(|video| (video.width, video.height)))
-                    .unwrap_or((0, 0));
-                cue.map(|cue| Cue {
-                    text: cue.text,
-                    bitmap: cue.bitmap.map(|bitmap| CueBitmap {
-                        rgba: bitmap.rgba,
-                        width: bitmap.width,
-                        height: bitmap.height,
-                        x: bitmap.x,
-                        y: bitmap.y,
-                    }),
-                    video_width,
-                    video_height,
-                })
-            };
-            if let Ok(mut slot) = shared.cue.lock() {
-                *slot = payload;
-            }
-            shared.wake();
-        }
-    });
-}
-
 /// Decodes scrubber-hover thumbnails off the UI thread. One thumbnailer per
 /// source; frames are memoized in buckets by the thumbnailer itself.
 fn spawn_preview_worker(shared: Arc<Shared>) {
@@ -1294,12 +1288,97 @@ mod transport_tests {
     use super::*;
     use std::time::Instant;
 
+    #[track_caller]
     fn wait_until(condition: impl Fn() -> bool) {
         let start = Instant::now();
         while !condition() {
             assert!(start.elapsed() < Duration::from_secs(5), "Transport timed out");
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn shutdown_releases_parked_workers_and_their_player() {
+        let shared = Arc::new(Shared::new(None));
+        shared
+            .settings
+            .update(|value| value.metadata.enabled = false);
+        let held = Arc::downgrade(&shared);
+        spawn_media_event_pump(shared.clone());
+        spawn_time_pump(shared.clone());
+        spawn_preview_worker(shared.clone());
+        video::spawn_convert_thread(shared.clone());
+        crate::media_library::spawn_metadata_worker(shared.clone());
+        crate::metadata::spawn_online_metadata_worker(shared.clone());
+        shutdown(&shared);
+        drop(shared);
+        wait_until(|| held.upgrade().is_none());
+    }
+
+    #[test]
+    #[ignore = "Requires the FFmpeg command-line tool"]
+    fn subtitle_events_follow_track_switches_and_seeks() {
+        let folder = std::env::temp_dir().join(format!("era-subtitles-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        for track in ["first", "second"] {
+            std::fs::write(
+                folder.join(format!("{track}.srt")),
+                format!("1\n00:00:00,100 --> 00:00:03,000\n{track}\n\n"),
+            )
+            .unwrap();
+        }
+        assert!(
+            std::process::Command::new("ffmpeg")
+                .current_dir(&folder)
+                .args([
+                    "-nostdin",
+                    "-loglevel",
+                    "error",
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=black:size=320x180:rate=24:duration=6",
+                    "-i",
+                    "first.srt",
+                    "-i",
+                    "second.srt",
+                    "-map",
+                    "0:v",
+                    "-map",
+                    "1:s",
+                    "-map",
+                    "2:s",
+                    "-c:v",
+                    "mpeg4",
+                    "-c:s",
+                    "srt",
+                    "tracks.mkv",
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let shared = Arc::new(Shared::new(None));
+        spawn_media_event_pump(shared.clone());
+        spawn_time_pump(shared.clone());
+        let caption = || shared.subtitles.lock().unwrap().active.clone();
+        let showing = |text: &str| caption().is_some_and(|cue| cue.text.trim() == text);
+        open_source(&shared, folder.join("tracks.mkv").to_str().unwrap()).unwrap();
+        // Hide only the overlay. The current cue should be ready on enable.
+        wait_until(|| showing("first"));
+        wait_until(|| shared.time.lock().unwrap().position > 0.0);
+        let state = shared.subtitles.lock().unwrap().clone();
+        assert_eq!((state.video_width, state.video_height), (320, 180));
+        select_subtitle_track(&shared, 2).unwrap();
+        wait_until(|| showing("second"));
+        seek_media(&shared, 4.0).unwrap();
+        wait_until(|| caption().is_none());
+        seek_media(&shared, 0.0).unwrap();
+        wait_until(|| showing("second"));
+        shutdown(&shared);
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]

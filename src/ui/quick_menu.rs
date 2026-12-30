@@ -8,6 +8,43 @@ use crate::ui::{quick_language_id, quick_settings_id};
 use rust_glass::prelude::*;
 use std::sync::Arc;
 
+/// Only lay out visible rows. Keep each button's identity tied to the
+/// original index when a row scrolls into or out of the viewport.
+fn playlist_rows<'a, T>(
+    ui: &mut Ui,
+    items: &'a [T],
+    current: Option<usize>,
+    title: impl Fn(&T) -> &str,
+) -> Option<&'a T> {
+    if items.is_empty() {
+        ui.secondary("Nothing queued yet");
+        return None;
+    }
+    let height = ui.ctx.theme.control_height * 0.8; // Button::small
+    ScrollArea::new().id("quick-playlist").height(148.0).show(ui, |ui| {
+        let style = TextStyle::new(12.0).weight(Weight::Medium);
+        let mut clicked = None;
+        let scope = ui.make_id("playlist-item");
+        super::rows::show(ui, scope, height.to_bits() as u64, items.len(), 0.0, |_| height, |ui, index, id| {
+            let item = &items[index];
+            let label = title(item);
+            let selected;
+            let name = if current == Some(index) {
+                selected = format!("▸ {label}");
+                &selected
+            } else {
+                label
+            };
+            let name = crate::ui::ellipsize(ui.ctx, name, &style, ui.available_width() - 26.0);
+            let button = rust_glass::widgets::button::Button::new(&name).id(id).small().plain();
+            if ui.add(button).clicked() {
+                clicked = Some(item);
+            }
+        });
+        clicked
+    })
+}
+
 /// The quick-settings popup, anchored to the gear button. The playlist sits
 /// at the top and the playback controls at the bottom, all inside the
 /// popup's padding.
@@ -39,78 +76,23 @@ pub fn settings_menu(ctx: &mut Context, shared: &Arc<Shared>, anchor: Rect, open
                 // A Jellyfin session carries its own queue — the episodes of
                 // the series autoplay walks — so it takes the panel's place
                 // while one is playing.
-                let jellyfin_queue = crate::playback::session_snapshot(shared).and_then(|session| {
-                    match session.origin {
-                        crate::playback::PlayOrigin::Jellyfin { source_id, .. }
-                            if !session.queue.is_empty() =>
-                        {
-                            Some((source_id, session.queue, session.queue_index))
-                        }
-                        _ => None,
-                    }
-                });
-                let playlist = shared.playlist.lock().map(|p| p.view()).unwrap_or_default();
-                if let Some((source_id, queue, current)) = jellyfin_queue {
-                    ScrollArea::new().id("quick-playlist").height(148.0).show(ui, |ui| {
-                        let style = TextStyle::new(12.0).weight(Weight::Medium);
-                        for (index, item) in queue.iter().enumerate() {
-                            let selected = Some(index) == current;
-                            let name = if selected {
-                                format!("▸ {}", item.title)
-                            } else {
-                                item.title.clone()
-                            };
-                            let name =
-                                crate::ui::ellipsize(ui.ctx, &name, &style, ui.available_width() - 26.0);
-                            if ui
-                                .add(rust_glass::widgets::button::Button::new(&name).small().plain())
-                                .clicked()
-                            {
-                                let worker = shared.clone();
-                                let item_id = item.item_id.clone();
-                                let title = item.title.clone();
-                                let source_id = source_id.clone();
-                                std::thread::spawn(move || {
-                                    let _ = crate::playback::open_request(
-                                        &worker,
-                                        crate::playback::PlayRequest::jellyfin(
-                                            &source_id, &item_id, &title,
-                                        ),
-                                        None,
-                                    );
-                                });
-                                ui.ctx.set_popup(quick_settings_id(), false);
-                            }
-                        }
-                    });
-                } else if playlist.items.is_empty() {
-                    ui.secondary("Nothing queued yet");
+                let request = if let Some(queue) = crate::playback::jellyfin_queue(shared) {
+                    playlist_rows(ui, &queue.items, queue.current, |item| &item.title).map(|item| {
+                        crate::playback::PlayRequest::jellyfin(&queue.source, &item.item_id, &item.title)
+                    })
                 } else {
-                    ScrollArea::new().id("quick-playlist").height(148.0).show(ui, |ui| {
-                        let style = TextStyle::new(12.0).weight(Weight::Medium);
-                        for (index, item) in playlist.items.iter().enumerate() {
-                            let selected = index == playlist.index;
-                            let name = if selected {
-                                format!("▸ {}", item.name)
-                            } else {
-                                item.name.clone()
-                            };
-                            // Plain buttons size to their label; trim long names
-                            // so they end at the padding, not at the popup edge.
-                            let name =
-                                crate::ui::ellipsize(ui.ctx, &name, &style, ui.available_width() - 26.0);
-                            if ui
-                                .add(rust_glass::widgets::button::Button::new(&name).small().plain())
-                                .clicked()
-                            {
-                                let worker = shared.clone();
-                                std::thread::spawn(move || {
-                                    let _ = player::play_playlist_item(&worker, index);
-                                });
-                                ui.ctx.set_popup(quick_settings_id(), false);
-                            }
-                        }
+                    let playlist = shared.playlist.lock().map(|p| p.clone()).unwrap_or_default();
+                    playlist_rows(ui, &playlist.items, Some(playlist.index), |item| &item.name)
+                        .map(|item| crate::playback::PlayRequest::local(&item.path))
+                };
+                if let Some(request) = request {
+                    // Use the clicked snapshot even if a folder scan completes
+                    // between the click and the worker running.
+                    let worker = shared.clone();
+                    std::thread::spawn(move || {
+                        let _ = crate::playback::open_request(&worker, request, None);
                     });
+                    ui.ctx.set_popup(quick_settings_id(), false);
                 }
                 ui.separator();
 
@@ -152,10 +134,27 @@ pub fn settings_menu(ctx: &mut Context, shared: &Arc<Shared>, anchor: Rect, open
     });
 }
 
+/// A seek may have the engine locked across several frames. Keep the
+/// previous choices visible, but never reuse them for a different source.
+pub(super) fn track_list(ctx: &mut Context, shared: &Shared) -> Arc<player::TrackList> {
+    let id = Id::new("player-tracks");
+    let generation = shared.sequence.generation();
+    if let Some(tracks) = player::track_list(shared) {
+        let tracks = Arc::new(tracks);
+        ctx.set(id, (generation, tracks.clone()));
+        return tracks;
+    }
+    ctx.request_repaint_after(std::time::Duration::from_millis(16));
+    ctx.try_get::<(u64, Arc<player::TrackList>)>(id)
+        .filter(|(source, _)| *source == generation)
+        .map(|(_, tracks)| tracks)
+        .unwrap_or_default()
+}
+
 /// The track picker popup, anchored to the language button.
 pub fn language_menu(ctx: &mut Context, shared: &Arc<Shared>, anchor: Rect) {
     rust_glass::widgets::popup::popup(ctx, quick_language_id(), anchor, 290.0, |ui| {
-        let tracks = player::track_list(shared);
+        let tracks = track_list(ui.ctx, shared);
         ui.padded(vec2(12.0, 4.0), |ui| {
             ui.caption("Audio");
             if tracks.audio.is_empty() {
