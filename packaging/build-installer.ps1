@@ -43,7 +43,7 @@ if ($Publish) { $Sign = $true; $Manifest = $true }
 $root = Split-Path -Parent $PSScriptRoot
 $deployDir = if ($env:DEPLOY_DIR) { $env:DEPLOY_DIR } else { Join-Path (Split-Path -Parent $root) "deploy" }
 $config = Join-Path $PSScriptRoot "app-pack.json"
-if (-not (Test-Path (Join-Path $deployDir "package.json"))) {
+if (-not (Test-Path (Join-Path $deployDir "src-tauri\Cargo.toml"))) {
     throw "deploy not found at $deployDir (set DEPLOY_DIR or clone it as a sibling)."
 }
 
@@ -106,7 +106,7 @@ Write-Host "==> 4/5 Building the deploy installer" -ForegroundColor Cyan
 $env:DEPLOY_APP_CONFIG = $config
 Push-Location $deployDir
 try {
-    cmd /c "npm run tauri build -- --no-bundle"
+    cargo build --release --locked
     if ($LASTEXITCODE -ne 0) { throw "deploy build failed" }
 } finally { Pop-Location }
 Copy-Item (Join-Path $deployDir "src-tauri\target\release\deploy.exe") $setupExe -Force
@@ -125,23 +125,19 @@ if ($Sign) {
 if ($Manifest) {
     $sigPath = "$setupExe.sig"
     if (Test-Path -LiteralPath $sigPath) { Remove-Item -LiteralPath $sigPath -Force }
-    $keyFile = Join-Path $PSScriptRoot "keys\$($cfg.appName)-update.key"
-    # Era is a plain cargo project with no npm workspace, so run the tauri
-    # signer (it writes the minisign signature the updater verifies) from
-    # deploy's node_modules, which step 4 already required.
-    $tauri = Join-Path $deployDir "node_modules\.bin\tauri.cmd"
-    if (-not (Test-Path -LiteralPath $tauri)) { throw "tauri CLI not found at $tauri (run npm ci in $deployDir first)." }
-    Push-Location $deployDir
-    try {
-        if ($env:TAURI_SIGNING_PRIVATE_KEY) {
-            & $tauri signer sign $setupExe
-        } elseif (Test-Path -LiteralPath $keyFile) {
-            & $tauri signer sign --private-key-path $keyFile $setupExe
-        } else {
+    $signer = Join-Path $deployDir "src-tauri\target\release\deploy-signer.exe"
+    if (-not (Test-Path -LiteralPath $signer)) { throw "deploy-signer not found at $signer (deploy build failed)." }
+    if ($env:TAURI_SIGNING_PRIVATE_KEY) {
+        $keyFile = Join-Path $env:TEMP "deploy-$($cfg.appName)-update.key"
+        [IO.File]::WriteAllText($keyFile, $env:TAURI_SIGNING_PRIVATE_KEY, [Text.UTF8Encoding]::new($false))
+    } else {
+        $keyFile = Join-Path $PSScriptRoot "keys\$($cfg.appName)-update.key"
+        if (-not (Test-Path -LiteralPath $keyFile)) {
             throw "No updater signing key. Set TAURI_SIGNING_PRIVATE_KEY or run deploy\scripts\setup-signing.ps1."
         }
-        if ($LASTEXITCODE -ne 0) { throw "updater signing failed" }
-    } finally { Pop-Location }
+    }
+    & $signer sign $keyFile $setupExe
+    if ($LASTEXITCODE -ne 0) { throw "updater signing failed" }
 
     & (Join-Path $deployDir "scripts\make-release-manifest.ps1") `
         -Config $config `

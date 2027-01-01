@@ -185,10 +185,6 @@ jobs:
         working-directory: glass-ui
         run: npm ci
 
-      - name: Install deploy dependencies
-        working-directory: deploy
-        run: npm ci
-
       - name: Import code-signing certificate
         env:
           WINDOWS_CERT_PFX: ${{ secrets.WINDOWS_CERT_PFX }}
