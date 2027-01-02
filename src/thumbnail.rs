@@ -46,7 +46,7 @@ unsafe impl Send for Thumbnailer {}
 
 impl Thumbnailer {
     pub fn open(source: &str) -> Result<Self, String> {
-        media_playback_engine::init_ffmpeg().map_err(|error| error.to_string())?;
+        ffmpeg_next::init().map_err(|error| error.to_string())?;
         let input = format::input(source).map_err(|error| format!("open failed: {error}"))?;
         let (stream_index, time_base, parameters) = {
             let stream = input
