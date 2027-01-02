@@ -104,7 +104,7 @@ Write-Host "==> 3/5 Building identity package" -ForegroundColor Cyan
 
 Write-Host "==> 4/5 Building the deploy installer" -ForegroundColor Cyan
 $env:DEPLOY_APP_CONFIG = $config
-Push-Location $deployDir
+Push-Location (Join-Path $deployDir "src-tauri")
 try {
     cargo build --release --locked
     if ($LASTEXITCODE -ne 0) { throw "deploy build failed" }
